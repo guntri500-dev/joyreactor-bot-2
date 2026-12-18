@@ -1,8 +1,11 @@
 import base64
 import json
+import logging
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import time
 from datetime import datetime
 import requests
@@ -20,6 +23,15 @@ FALLBACK_RATING = 10      # Запасной порог рейтинга (от 1
 MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
+
+# FIX: логирование вместо print — работает и в cron/GitHub Actions
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    stream=sys.stdout,
+)
+log = logging.getLogger("joyreactor_bot")
 
 BANNED_KEYWORDS = [
     "nsfw", "эротика", "18+", "pron", "порно", "секс", "сиськи", "попа", "жопа", "ню", "nude",
@@ -95,8 +107,9 @@ def load_history():
 
 
 def save_history(history):
+    # FIX: indent=None — быстрее и меньше размер файла при 1500 элементах
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-1500:], f, ensure_ascii=False, indent=2)
+        json.dump(history[-1500:], f, ensure_ascii=False, separators=(",", ":"))
 
 
 def is_clean_post(tags, text):
@@ -104,8 +117,10 @@ def is_clean_post(tags, text):
     full_text_lower = (" ".join(tags) + " " + text).lower()
 
     for bad in BANNED_KEYWORDS:
+        # FIX: для тегов проверяем подстроку (ловим "порнуха", "сексуальный", "политота" и т.п.),
+        # а не только точное совпадение токена. Для текста оставляем word-boundary.
+        in_tags = any(bad in tag for tag in lower_tags)
         escaped = re.escape(bad)
-        in_tags = any(tag == bad or bad in re.split(r"[\s,.-]+", tag) for tag in lower_tags)
         word_regex = re.compile(rf"(^|[^а-яёa-z0-9]){escaped}([^а-яёa-z0-9]|$)", re.IGNORECASE)
         if in_tags or word_regex.search(full_text_lower):
             return False
@@ -187,25 +202,34 @@ def translate_to_russian(text):
     if not clean or is_mostly_russian(clean):
         return clean
 
-    try:
-        api_host = ".".join(["translate", "googleapis", "com"])
-        url = "https:" + "/" + "/" + api_host + "/translate_a/single"
-        params = {
-            "client": "gtx",
-            "sl": "auto",
-            "tl": "ru",
-            "dt": "t",
-            "q": clean[:400],
-        }
-        resp = requests.get(url, params=params, timeout=10)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data and isinstance(data, list) and data[0]:
-                translated = "".join(part[0] for part in data[0] if part and part[0])
-                if translated.strip():
-                    return translated.strip()
-    except Exception as e:
-        print(f"Ошибка перевода (gtx): {e}", flush=True)
+    # FIX: один ретрай на случай сетевого сбоя Google Translate
+    for attempt in range(2):
+        try:
+            api_host = ".".join(["translate", "googleapis", "com"])
+            url = "https:" + "/" + "/" + api_host + "/translate_a/single"
+            params = {
+                "client": "gtx",
+                "sl": "auto",
+                "tl": "ru",
+                "dt": "t",
+                "q": clean[:400],
+            }
+            resp = requests.get(url, params=params, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data and isinstance(data, list) and data[0]:
+                    # FIX: безопасная сборка перевода — не падаем на неожиданной структуре
+                    parts = []
+                    for part in data[0]:
+                        if isinstance(part, list) and part and isinstance(part[0], str):
+                            parts.append(part[0])
+                    translated = "".join(parts)
+                    if translated.strip():
+                        return translated.strip()
+        except Exception as e:
+            log.warning("Ошибка перевода (gtx, попытка %d): %s", attempt + 1, e)
+            if attempt == 0:
+                time.sleep(2)
 
     return clean
 
@@ -282,13 +306,24 @@ def fetch_youtube_metadata_fast(video_id):
             data = res.json()
             result["title"] = str(data.get("title") or "").strip()
             result["channel"] = str(data.get("author_name") or "").strip()
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("oembed не отдал метаданные для %s: %s", video_id, e)
     return result
 
 
 def fetch_best_youtube_posts(session, history):
-    seen_ids = set(str(x) for x in history)
+    # FIX: история теперь хранит и post_id, и yt_id — защита от репостов
+    seen_ids = set()
+    seen_yt_history = set()
+    for x in history:
+        if isinstance(x, dict):
+            if x.get("id"):
+                seen_ids.add(str(x["id"]))
+            if x.get("yt_id"):
+                seen_yt_history.add(str(x["yt_id"]))
+        else:
+            seen_ids.add(str(x))
+
     base_url = get_base_url()
     api_url = get_api_url()
 
@@ -325,12 +360,12 @@ def fetch_best_youtube_posts(session, history):
 
     resp = session.post(api_url, json={"query": query}, timeout=45)
     if resp.status_code != 200:
-        print(f"Ошибка JoyReactor API: HTTP {resp.status_code}", flush=True)
+        log.error("Ошибка JoyReactor API: HTTP %s", resp.status_code)
         return []
 
     data = resp.json()
     if data.get("errors"):
-        print("Предупреждения GraphQL:", data["errors"][:2], flush=True)
+        log.warning("Предупреждения GraphQL: %s", data["errors"][:2])
 
     unique_posts = {}
     root_data = data.get("data") or {}
@@ -345,11 +380,11 @@ def fetch_best_youtube_posts(session, history):
                     if pid not in unique_posts:
                         unique_posts[pid] = p
 
-    print(f"Всего проверено уникальных постов: {len(unique_posts)}", flush=True)
+    log.info("Всего проверено уникальных постов: %d", len(unique_posts))
 
     primary_candidates = []
     fallback_candidates = []
-    seen_yt_ids = set()
+    seen_yt_ids = set(seen_yt_history)  # FIX: учитываем yt_id из истории
     now_ts = time.time()
 
     for post_id, post in unique_posts.items():
@@ -447,24 +482,32 @@ def _try_download_mode(yt_id, output_path, use_cookies):
     if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
         info_opts["cookiefile"] = COOKIES_FILE
 
-    with yt_dlp.YoutubeDL(info_opts) as ydl:
-        info = ydl.extract_info(search_query, download=False)
-        entries = info.get("entries") or [info]
-        entry = entries[0] if entries else {}
-        duration = float(entry.get("duration") or 0)
-        yt_desc = clean_youtube_description(entry.get("description") or "")
-
-        if duration <= 0 or duration > MAX_DURATION:
-            return False, duration, yt_desc
-
+    # FIX: один extract_info с download=True вместо двух запросов к YouTube.
+    # Длительность и описание берём из возвращённого info.
     dl_opts = {
         **info_opts,
         "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
         "merge_output_format": "mp4",
         "outtmpl": f"{base_name}.%(ext)s",
     }
+
     with yt_dlp.YoutubeDL(dl_opts) as ydl:
-        ydl.download([search_query])
+        info = ydl.extract_info(search_query, download=True)
+        entries = info.get("entries") or [info]
+        entry = entries[0] if entries else {}
+        duration = float(entry.get("duration") or 0)
+        yt_desc = clean_youtube_description(entry.get("description") or "")
+
+    if duration > MAX_DURATION:
+        # FIX: если видео слишком длинное — удаляем скачанный файл, чтобы не занимать место
+        for ext in ("mp4", "mkv", "webm"):
+            p = f"{base_name}.{ext}"
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        return False, duration, yt_desc
 
     expected_mp4 = f"{base_name}.mp4"
     if os.path.exists(expected_mp4) and os.path.getsize(expected_mp4) > 20000:
@@ -489,7 +532,7 @@ def download_youtube_video(yt_id, output_path):
             if duration > MAX_DURATION:
                 return False, duration, yt_desc
         except Exception as e:
-            print(f"Попытка ({label}) для {yt_id} не удалась: {e}", flush=True)
+            log.warning("Попытка (%s) для %s не удалась: %s", label, yt_id, e)
 
     return False, 0.0, ""
 
@@ -545,10 +588,11 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
             f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)'[outv]"
         )
 
+        # FIX: фиксируем framerate входа-обложки, чтобы overlay не дёргался на 60fps-исходниках
         cmd = [
             "ffmpeg", "-y",
             "-i", video_path,
-            "-loop", "1", "-t", "0.2", "-i", thumb_path,
+            "-loop", "1", "-framerate", "30", "-t", "0.2", "-i", thumb_path,
             "-filter_complex", vf_filter,
             "-map", "[outv]",
         ]
@@ -568,10 +612,10 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
 
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            print("Оригинальная обложка успешно вклеена на весь кадр в начале видео!", flush=True)
+            log.info("Оригинальная обложка успешно вклеена на весь кадр в начале видео!")
             return
     except Exception as e:
-        print(f"Ошибка при вклейке обложки на первый кадр: {e}", flush=True)
+        log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
 
     if video_path != output_path:
         os.rename(video_path, output_path)
@@ -587,27 +631,31 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
 
     raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
     if raw_size_mb <= TARGET_SIZE_MB:
-        print(f"Файл с превью весит {raw_size_mb:.2f} МБ (<= {TARGET_SIZE_MB} МБ), отправляем без пережатия.", flush=True)
+        log.info("Файл с превью весит %.2f МБ (<= %.2f МБ), отправляем без пережатия.", raw_size_mb, TARGET_SIZE_MB)
         os.rename(temp_with_cover, output_path)
         return
 
-    print(f"Файл весит {raw_size_mb:.2f} МБ, сжимаем в 2 прохода до {TARGET_SIZE_MB} МБ...", flush=True)
+    log.info("Файл весит %.2f МБ, сжимаем в 2 прохода до %.2f МБ...", raw_size_mb, TARGET_SIZE_MB)
     audio_bitrate = 64
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
 
     scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
 
+    # FIX: passlogfile в temp-директорию — не зависит от cwd и чистится сам
+    passlog_base = os.path.join(tempfile.gettempdir(), f"ffpass_{os.getpid()}_{int(time.time())}")
+
     pass1 = [
         "ffmpeg", "-y", "-i", temp_with_cover,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-        "-vf", scale_filter, "-pass", "1", "-an", "-f", "null", "/dev/null"
+        "-vf", scale_filter, "-pass", "1", "-passlogfile", passlog_base,
+        "-an", "-f", "null", os.devnull
     ]
     pass2 = [
         "ffmpeg", "-y", "-i", temp_with_cover,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
         "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
-        "-vf", scale_filter, "-pass", "2",
+        "-vf", scale_filter, "-pass", "2", "-passlogfile", passlog_base,
         "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
         "-movflags", "+faststart", output_path
     ]
@@ -616,6 +664,15 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
 
     if os.path.exists(temp_with_cover):
         os.remove(temp_with_cover)
+
+    # FIX: чистим passlog-файлы
+    for suffix in ("-0.log", "-0.log.mbtree"):
+        p = passlog_base + suffix
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
 
 
 def get_rank_badge(rank_index):
@@ -645,32 +702,62 @@ def send_video_to_lolka(file_path, text):
             }
         ]
     }
-    with open(file_path, "rb") as f:
-        files = {
-            "files[0]": (filename, f, "video/mp4")
-        }
-        resp = requests.post(
-            WEBHOOK_URL,
-            data={"payload_json": json.dumps(payload, ensure_ascii=False)},
-            files=files,
-            timeout=180
-        )
-    resp.raise_for_status()
+
+    # FIX: ретраи на 429/5xx — Discord периодически отдаёт rate limit
+    last_exc = None
+    for attempt in range(3):
+        try:
+            with open(file_path, "rb") as f:
+                files = {
+                    "files[0]": (filename, f, "video/mp4")
+                }
+                resp = requests.post(
+                    WEBHOOK_URL,
+                    data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                    files=files,
+                    timeout=180
+                )
+            if resp.status_code in (429, 500, 502, 503, 504):
+                retry_after = 5.0
+                try:
+                    ra = resp.json().get("retry_after")
+                    if ra:
+                        retry_after = float(ra)
+                except Exception:
+                    pass
+                log.warning("Discord HTTP %s, повтор через %.1f с (попытка %d/3)", resp.status_code, retry_after, attempt + 1)
+                time.sleep(retry_after)
+                continue
+            resp.raise_for_status()
+            return
+        except Exception as e:
+            last_exc = e
+            log.warning("Ошибка отправки в Лолку (попытка %d/3): %s", attempt + 1, e)
+            if attempt < 2:
+                time.sleep(5)
+    if last_exc:
+        raise last_exc
 
 
 def main():
-    print("Запуск скрипта парсера JoyReactor...", flush=True)
+    log.info("Запуск скрипта парсера JoyReactor...")
+
+    # FIX: проверяем webhook сразу, а не в момент отправки первого видео
+    if not WEBHOOK_URL:
+        log.error("Секрет LOLKA_WEBHOOK_URL не задан! Останавливаюсь.")
+        sys.exit(1)
+
     session = build_session()
     history = load_history()
 
     if os.path.exists(COOKIES_FILE):
-        print(f"Файл cookies.txt найден (размер: {os.path.getsize(COOKIES_FILE)} байт).", flush=True)
+        log.info("Файл cookies.txt найден (размер: %d байт).", os.path.getsize(COOKIES_FILE))
     else:
-        print("ВНИМАНИЕ: файл cookies.txt не найден!", flush=True)
+        log.warning("Файл cookies.txt не найден!")
 
-    print("Ищем Топ-12 лучших YouTube-видео за 7 дней на JoyReactor...", flush=True)
+    log.info("Ищем Топ-%d лучших YouTube-видео за 7 дней на JoyReactor...", TOP_COUNT)
     candidates = fetch_best_youtube_posts(session, history)
-    print(f"Найдено подходящих постов: {len(candidates)}", flush=True)
+    log.info("Найдено подходящих постов: %d", len(candidates))
 
     sent_count = 0
     for item in candidates:
@@ -684,7 +771,8 @@ def main():
         badge = get_rank_badge(sent_count)
 
         try:
-            print(f"[{sent_count + 1}/{TOP_COUNT}] Обрабатываем пост {post_id} (рейтинг +{item['rating']:.0f})...", flush=True)
+            log.info("[%d/%d] Обрабатываем пост %s (рейтинг +%.0f)...",
+                     sent_count + 1, TOP_COUNT, post_id, item["rating"])
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
             raw_title = yt_meta.get("title") or item["title"]
             ru_title = translate_to_russian(raw_title)
@@ -693,7 +781,8 @@ def main():
             ok, duration, yt_desc = download_youtube_video(item["yt_id"], raw_file)
 
             if not ok:
-                print(f"Пост {post_id} пропущен (длительность > {MAX_DURATION} сек или YouTube не отдал видео).", flush=True)
+                log.warning("Пост %s пропущен (длительность > %d сек или YouTube не отдал видео).",
+                            post_id, MAX_DURATION)
                 continue
 
             has_thumb = download_youtube_thumbnail(item["yt_id"], thumb_file)
@@ -701,7 +790,8 @@ def main():
             final_size = os.path.getsize(final_file) / (1024 * 1024)
 
             if final_size > 24.5:
-                print(f"Пост {post_id} слишком тяжелый после сжатия ({final_size:.2f} МБ), пропускаем.", flush=True)
+                log.warning("Пост %s слишком тяжелый после сжатия (%.2f МБ), пропускаем.",
+                            post_id, final_size)
                 continue
 
             ru_desc = build_russian_summary(
@@ -720,21 +810,27 @@ def main():
             caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
-            print(f"Пост {post_id} успешно отправлен в Лолку ({final_size:.2f} МБ)!", flush=True)
+            log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
 
-            history.append(post_id)
+            # FIX: сохраняем и post_id, и yt_id — защита от репостов
+            history.append({"id": post_id, "yt_id": item["yt_id"]})
             save_history(history)
             sent_count += 1
             time.sleep(5)
 
         except Exception as e:
-            print(f"Ошибка при обработке поста {post_id}: {e}", flush=True)
+            log.error("Ошибка при обработке поста %s: %s", post_id, e)
         finally:
-            for f in (raw_file, final_file, thumb_file, f"temp_cover_{final_file}", "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
+            for f in (raw_file, final_file, thumb_file,
+                      f"temp_cover_{final_file}",
+                      "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
                 if os.path.exists(f):
-                    os.remove(f)
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
 
-    print(f"Готово! Всего отправлено видео за запуск: {sent_count}", flush=True)
+    log.info("Готово! Всего отправлено видео за запуск: %d", sent_count)
 
 
 if __name__ == "__main__":
