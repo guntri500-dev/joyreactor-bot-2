@@ -1,1 +1,54 @@
+name: Weekly JoyReactor Top 12 to Lolka
 
+on:
+  schedule:
+    - cron: '0 12 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Скачивание репозитория
+        uses: actions/checkout@v4
+
+      - name: Настройка Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Установка Deno (JS-движок для yt-dlp)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Установка FFmpeg и библиотек
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install --upgrade "yt-dlp[default]" requests curl_cffi  deep-translator
+
+      - name: Создание файла куков
+        env:
+          JR_COOKIES: ${{ secrets.JR_COOKIES }}
+        run: |
+          if [ -n "$JR_COOKIES" ]; then
+            echo "$JR_COOKIES" > cookies.txt
+          fi
+
+      - name: Запуск парсера и отправка видео
+        env:
+          LOLKA_WEBHOOK_URL: ${{ secrets.LOLKA_WEBHOOK_URL }}
+        run: python bot.py
+
+      - name: Очистка куков и сохранение истории posted_ids.json
+        run: |
+          rm -f cookies.txt
+          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add posted_ids.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список отправленных видео" && git push)
