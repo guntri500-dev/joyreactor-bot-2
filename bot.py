@@ -16,16 +16,16 @@ from curl_cffi import requests as cffi_requests
 HISTORY_FILE = "posted_ids.json"
 COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
-TARGET_SIZE_MB = 20.0     # Целевой размер видео (безопасный запас под лимит 25 МБ)
+TARGET_SIZE_MB = 24.0     # FIX: 24 МБ вместо 20 — меньше потерь яркости при сжатии
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 25           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
-MAX_AGE_HOURS = 336       # FIX: 14 дней вместо 7 — больше кандидатов без снижения рейтинга
+MAX_AGE_HOURS = 336       # 14 дней
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
-# FIX: пагинация через postPager (ALL-лента), 3 страницы на тег
-PAGES_PER_TAG = 3
+# FIX: 5 страниц на тег
+PAGES_PER_TAG = 5
 POSTS_PER_PAGE = 10
 
 logging.basicConfig(
@@ -315,7 +315,6 @@ def fetch_youtube_metadata_fast(video_id):
 
 
 def fetch_tag_posts_paginated(session, tag_name, pages=PAGES_PER_TAG):
-    """Забирает несколько страниц постов для одного тега через postPager(ALL) + offset."""
     api_url = get_api_url()
     all_posts = []
 
@@ -485,7 +484,9 @@ def download_youtube_thumbnail(yt_id, thumb_path):
 
 def _try_download_mode(yt_id, output_path, use_cookies):
     base_name = os.path.splitext(output_path)[0]
-    search_query = f"ytsearch1:{yt_id}"
+
+    # FIX: прямой URL вместо ytsearch1 — исключает «левый ролик»
+    search_query = get_yt_watch_url(yt_id)
 
     info_opts = {
         "quiet": True,
@@ -594,9 +595,10 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
 
         target_w, target_h = 1280, 720
 
+        # FIX: eq только для кадра обложки — чуть сочнее цвета
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-            f"crop={w}:{h},setsar=1[thumb];"
+            f"crop={w}:{h},eq=contrast=1.05:saturation=1.10,setsar=1[thumb];"
             f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
             f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
             f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
@@ -619,14 +621,15 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-preset", "fast",
-            "-crf", "22",
+            # FIX: crf 18 вместо 22 — обложка сохраняется ярче
+            "-crf", "18",
             "-movflags", "+faststart",
             output_path
         ])
 
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            log.info("Обложка вклеена + кадр нормализован до 1280x720!")
+            log.info("Обложка вклеена (crf=18, eq) + кадр нормализован до 1280x720!")
             return
     except Exception as e:
         log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
@@ -782,8 +785,9 @@ def main():
         badge = get_rank_badge(sent_count)
 
         try:
-            log.info("[%d/%d] Обрабатываем пост %s (рейтинг +%.0f)...",
-                     sent_count + 1, TOP_COUNT, post_id, item["rating"])
+            # FIX: логируем yt_id, чтобы видеть, что скачивается
+            log.info("[%d/%d] Обрабатываем пост %s (yt_id=%s, рейтинг +%.0f)...",
+                     sent_count + 1, TOP_COUNT, post_id, item["yt_id"], item["rating"])
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
             raw_title = yt_meta.get("title") or item["title"]
             ru_title = translate_to_russian(raw_title)
