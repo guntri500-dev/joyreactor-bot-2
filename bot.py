@@ -24,7 +24,6 @@ MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
-# FIX: логирование вместо print — работает и в cron/GitHub Actions
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -45,16 +44,25 @@ BANNED_KEYWORDS = [
     "жесть", "расчлененка", "gore", "кровь", "смерть", "труп", "убийство", "авария", "дтп",
     "насилие", "драка", "избиение", "суицид", "самоубийство", "травма", "перелом",
     "роскомнадзор", "наркотики", "мефедрон", "закладки", "экстремизм", "терроризм",
-    "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно"
+    "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно",
+    # FIX: добавлены бан-теги, которых не было в исходном списке
+    "anime adult", "anime ero", "anime ero cosplay", "anime mild ero",
+    "эро комиксы", "ero comics", "секретки", "секретный раздел",
 ]
 
+# FIX (пункт 2): расширенный список тегов — больше уникальных постов в выборке.
+# Порог рейтинга НЕ снижен: MIN_RATING=25 / FALLBACK_RATING=10 остаются как были.
 YOUTUBE_SEARCH_TAGS = [
     "youtube", "видео", "игры", "музыка", "трейлер", "юмор", "кино",
     "geek", "анимация", "технологии", "космос", "мультфильмы",
     "видео со звуком", "наука", "фэндомы", "аниме",
     "приколы", "мемы", "котики", "животные", "shorts", "short",
     "смешное видео", "клип", "кавер", "cover", "обзор", "интересное",
-    "арт", "разное", "песочница"
+    "арт", "разное", "песочница",
+    # добавленные теги:
+    "видеогифки", "webm", "mp4", "звук", "клипы", "трейлеры",
+    "сериалы", "игровые", "летсплей", "стрим", "нарезка",
+    "момент", "фрагмент", "запись", "реакция",
 ]
 
 
@@ -107,7 +115,6 @@ def load_history():
 
 
 def save_history(history):
-    # FIX: indent=None — быстрее и меньше размер файла при 1500 элементах
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history[-1500:], f, ensure_ascii=False, separators=(",", ":"))
 
@@ -117,8 +124,6 @@ def is_clean_post(tags, text):
     full_text_lower = (" ".join(tags) + " " + text).lower()
 
     for bad in BANNED_KEYWORDS:
-        # FIX: для тегов проверяем подстроку (ловим "порнуха", "сексуальный", "политота" и т.п.),
-        # а не только точное совпадение токена. Для текста оставляем word-boundary.
         in_tags = any(bad in tag for tag in lower_tags)
         escaped = re.escape(bad)
         word_regex = re.compile(rf"(^|[^а-яёa-z0-9]){escaped}([^а-яёa-z0-9]|$)", re.IGNORECASE)
@@ -202,7 +207,6 @@ def translate_to_russian(text):
     if not clean or is_mostly_russian(clean):
         return clean
 
-    # FIX: один ретрай на случай сетевого сбоя Google Translate
     for attempt in range(2):
         try:
             api_host = ".".join(["translate", "googleapis", "com"])
@@ -218,7 +222,6 @@ def translate_to_russian(text):
             if resp.status_code == 200:
                 data = resp.json()
                 if data and isinstance(data, list) and data[0]:
-                    # FIX: безопасная сборка перевода — не падаем на неожиданной структуре
                     parts = []
                     for part in data[0]:
                         if isinstance(part, list) and part and isinstance(part[0], str):
@@ -312,7 +315,6 @@ def fetch_youtube_metadata_fast(video_id):
 
 
 def fetch_best_youtube_posts(session, history):
-    # FIX: история теперь хранит и post_id, и yt_id — защита от репостов
     seen_ids = set()
     seen_yt_history = set()
     for x in history:
@@ -339,12 +341,15 @@ def fetch_best_youtube_posts(session, history):
       }
     """
 
+    # FIX (пункт 1): добавлена лента ALL — больше постов в выборке,
+    # фильтр по рейтингу (10+) всё равно отсекает шлак.
     tag_blocks = []
     for idx, tag_name in enumerate(YOUTUBE_SEARCH_TAGS):
         tag_blocks.append(f"""
         t{idx}: tag(name: "{tag_name}") {{
           bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
           goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
+          allPager: postPager(type: ALL) {{ posts {{ {post_fields} }} }}
         }}
         """)
 
@@ -353,12 +358,13 @@ def fetch_best_youtube_posts(session, history):
       mainTag: tag(name: null) {{
         bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
         goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
+        allPager: postPager(type: ALL) {{ posts {{ {post_fields} }} }}
       }}
       {"".join(tag_blocks)}
     }}
     """
 
-    resp = session.post(api_url, json={"query": query}, timeout=45)
+    resp = session.post(api_url, json={"query": query}, timeout=60)
     if resp.status_code != 200:
         log.error("Ошибка JoyReactor API: HTTP %s", resp.status_code)
         return []
@@ -372,7 +378,8 @@ def fetch_best_youtube_posts(session, history):
     for tag_obj in root_data.values():
         if not tag_obj:
             continue
-        for pager_key in ("bestPager", "goodPager"):
+        # FIX (пункт 1): собираем также allPager
+        for pager_key in ("bestPager", "goodPager", "allPager"):
             pager = tag_obj.get(pager_key) or {}
             for p in (pager.get("posts") or []):
                 if p and p.get("id"):
@@ -384,7 +391,7 @@ def fetch_best_youtube_posts(session, history):
 
     primary_candidates = []
     fallback_candidates = []
-    seen_yt_ids = set(seen_yt_history)  # FIX: учитываем yt_id из истории
+    seen_yt_ids = set(seen_yt_history)
     now_ts = time.time()
 
     for post_id, post in unique_posts.items():
@@ -482,8 +489,6 @@ def _try_download_mode(yt_id, output_path, use_cookies):
     if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
         info_opts["cookiefile"] = COOKIES_FILE
 
-    # FIX: один extract_info с download=True вместо двух запросов к YouTube.
-    # Длительность и описание берём из возвращённого info.
     dl_opts = {
         **info_opts,
         "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
@@ -499,7 +504,6 @@ def _try_download_mode(yt_id, output_path, use_cookies):
         yt_desc = clean_youtube_description(entry.get("description") or "")
 
     if duration > MAX_DURATION:
-        # FIX: если видео слишком длинное — удаляем скачанный файл, чтобы не занимать место
         for ext in ("mp4", "mkv", "webm"):
             p = f"{base_name}.{ext}"
             if os.path.exists(p):
@@ -588,7 +592,6 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
             f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)'[outv]"
         )
 
-        # FIX: фиксируем framerate входа-обложки, чтобы overlay не дёргался на 60fps-исходниках
         cmd = [
             "ffmpeg", "-y",
             "-i", video_path,
@@ -642,7 +645,6 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
 
     scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
 
-    # FIX: passlogfile в temp-директорию — не зависит от cwd и чистится сам
     passlog_base = os.path.join(tempfile.gettempdir(), f"ffpass_{os.getpid()}_{int(time.time())}")
 
     pass1 = [
@@ -665,7 +667,6 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
     if os.path.exists(temp_with_cover):
         os.remove(temp_with_cover)
 
-    # FIX: чистим passlog-файлы
     for suffix in ("-0.log", "-0.log.mbtree"):
         p = passlog_base + suffix
         if os.path.exists(p):
@@ -703,7 +704,6 @@ def send_video_to_lolka(file_path, text):
         ]
     }
 
-    # FIX: ретраи на 429/5xx — Discord периодически отдаёт rate limit
     last_exc = None
     for attempt in range(3):
         try:
@@ -725,7 +725,7 @@ def send_video_to_lolka(file_path, text):
                         retry_after = float(ra)
                 except Exception:
                     pass
-                log.warning("Discord HTTP %s, повтор через %.1f с (попытка %d/3)", resp.status_code, retry_after, attempt + 1)
+                log.warning("Lolka HTTP %s, повтор через %.1f с (попытка %d/3)", resp.status_code, retry_after, attempt + 1)
                 time.sleep(retry_after)
                 continue
             resp.raise_for_status()
@@ -742,7 +742,6 @@ def send_video_to_lolka(file_path, text):
 def main():
     log.info("Запуск скрипта парсера JoyReactor...")
 
-    # FIX: проверяем webhook сразу, а не в момент отправки первого видео
     if not WEBHOOK_URL:
         log.error("Секрет LOLKA_WEBHOOK_URL не задан! Останавливаюсь.")
         sys.exit(1)
@@ -812,7 +811,6 @@ def main():
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
 
-            # FIX: сохраняем и post_id, и yt_id — защита от репостов
             history.append({"id": post_id, "yt_id": item["yt_id"]})
             save_history(history)
             sent_count += 1
