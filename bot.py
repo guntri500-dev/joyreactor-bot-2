@@ -653,7 +653,7 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
         return
 
     log.info("Файл весит %.2f МБ, сжимаем в 2 прохода до %.2f МБ...", raw_size_mb, TARGET_SIZE_MB)
-    audio_bitrate = 64
+    audio_bitrate = 48
     target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
     video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
 
