@@ -20,13 +20,13 @@ TARGET_SIZE_MB = 20.0     # Целевой размер видео (безопа
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 25           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
-MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
+MAX_AGE_HOURS = 336       # FIX: 14 дней вместо 7 — больше кандидатов без снижения рейтинга
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
-# FIX: поиск через Query.search вместо обхода тегов.
-# Пагинация — 2 страницы (по ~10 постов на страницу).
-SEARCH_PAGES = 2
+# FIX: пагинация через postPager (ALL-лента), 3 страницы на тег
+PAGES_PER_TAG = 3
+POSTS_PER_PAGE = 10
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,8 +53,6 @@ BANNED_KEYWORDS = [
     "эро комиксы", "ero comics", "секретки", "секретный раздел",
 ]
 
-# FIX: список тегов больше не используется для обхода лент,
-# но оставлен на случай, если захочешь ограничить поиск по тегам.
 YOUTUBE_SEARCH_TAGS = [
     "youtube", "видео", "игры", "музыка", "трейлер", "юмор", "кино",
     "geek", "анимация", "технологии", "космос", "мультфильмы",
@@ -316,73 +314,57 @@ def fetch_youtube_metadata_fast(video_id):
     return result
 
 
-# FIX: новый поиск через Query.search с серверной фильтрацией по рейтингу и NSFW.
-SEARCH_QUERY = """
-query Search(
-  $query: String!,
-  $tagNames: [String!],
-  $showNsfw: Boolean,
-  $showUnsafe: Boolean,
-  $sortByRating: Boolean,
-  $minRating: Int,
-  $page: Int
-) {
-  search(
-    query: $query,
-    tagNames: $tagNames,
-    showNsfw: $showNsfw,
-    showUnsafe: $showUnsafe,
-    sortByRating: $sortByRating,
-    minRating: $minRating
-  ) {
-    excluded
-    postPager {
-      count
-      posts(page: $page) {
-        id header text rating createdAt nsfw unsafe banned
-        postTags { tag { name } }
-        attributes {
-          __typename
-          ... on PostAttributeEmbed { type value }
+def fetch_tag_posts_paginated(session, tag_name, pages=PAGES_PER_TAG):
+    """Забирает несколько страниц постов для одного тега через postPager(ALL) + offset."""
+    api_url = get_api_url()
+    all_posts = []
+
+    post_fields = """
+      id header text rating createdAt nsfw unsafe banned
+      postTags { tag { name } }
+      attributes {
+        __typename
+        ... on PostAttributeEmbed {
+          type
+          value
         }
       }
-    }
-  }
-}
-"""
+    """
 
+    for page in range(pages):
+        offset = page * POSTS_PER_PAGE
+        query = f"""
+        query {{
+          tag(name: "{tag_name}") {{
+            postPager(type: ALL) {{
+              posts(offset: {offset}) {{
+                {post_fields}
+              }}
+            }}
+          }}
+        }}
+        """
+        try:
+            resp = session.post(api_url, json={"query": query}, timeout=30)
+            if resp.status_code != 200:
+                log.warning("Тег %s, страница %d: HTTP %s", tag_name, page + 1, resp.status_code)
+                break
+            data = resp.json()
+            posts = (
+                data.get("data", {})
+                .get("tag", {})
+                .get("postPager", {})
+                .get("posts", [])
+            )
+            if not posts:
+                break
+            all_posts.extend(posts)
+            time.sleep(0.3)
+        except Exception as e:
+            log.warning("Тег %s, страница %d: ошибка %s", tag_name, page + 1, e)
+            break
 
-def search_posts_page(session, page):
-    """Один запрос Query.search для указанной страницы."""
-    api_url = get_api_url()
-    variables = {
-        "query": "",              # пустой запрос — ищем по всем постам
-        "tagNames": None,         # без фильтра по тегам (чтобы ловить посты без тега youtube)
-        "showNsfw": False,        # NSFW отключён на сервере
-        "showUnsafe": False,      # unsafe отключён
-        "sortByRating": True,     # сортировка по рейтингу
-        "minRating": FALLBACK_RATING,  # 10
-        "page": page,
-    }
-    try:
-        resp = session.post(api_url, json={"query": SEARCH_QUERY, "variables": variables}, timeout=60)
-        if resp.status_code != 200:
-            log.warning("Search page %d: HTTP %s", page, resp.status_code)
-            return []
-        data = resp.json()
-        if data.get("errors"):
-            log.warning("Search GraphQL errors: %s", data["errors"][:2])
-        search_obj = (data.get("data") or {}).get("search") or {}
-        if search_obj.get("excluded"):
-            log.info("Search page %d: excluded=true (сервер что-то исключил)", page)
-        pager = search_obj.get("postPager") or {}
-        posts = pager.get("posts") or []
-        total = pager.get("count")
-        log.info("Search page %d: получено %d постов (всего по запросу: %s)", page, len(posts), total)
-        return posts
-    except Exception as e:
-        log.warning("Search page %d: ошибка %s", page, e)
-        return []
+    return all_posts
 
 
 def fetch_best_youtube_posts(session, history):
@@ -399,20 +381,19 @@ def fetch_best_youtube_posts(session, history):
 
     base_url = get_base_url()
 
-    # FIX: собираем посты через Query.search, SEARCH_PAGES страниц.
     unique_posts = {}
-    for page in range(1, SEARCH_PAGES + 1):
-        posts = search_posts_page(session, page)
+    total_requests = 0
+
+    for tag_name in YOUTUBE_SEARCH_TAGS:
+        posts = fetch_tag_posts_paginated(session, tag_name, pages=PAGES_PER_TAG)
+        total_requests += PAGES_PER_TAG
         for p in posts:
             if p and p.get("id"):
                 pid = decode_relay_id(p["id"])
                 if pid not in unique_posts:
                     unique_posts[pid] = p
-        if len(posts) == 0:
-            break  # дальше страниц нет
-        time.sleep(0.3)
 
-    log.info("Всего проверено уникальных постов: %d", len(unique_posts))
+    log.info("Всего проверено уникальных постов: %d (запросов: ~%d)", len(unique_posts), total_requests)
 
     primary_candidates = []
     fallback_candidates = []
@@ -602,7 +583,6 @@ def has_audio_stream(video_path):
 
 
 def prepend_thumbnail_frame(video_path, thumb_path, output_path):
-    # Превью/обложка — не трогаем в этой версии, как просил.
     if not thumb_path or not os.path.exists(thumb_path):
         if video_path != output_path:
             os.rename(video_path, output_path)
@@ -785,8 +765,8 @@ def main():
     else:
         log.warning("Файл cookies.txt не найден!")
 
-    log.info("Ищем Топ-%d лучших YouTube-видео за 7 дней на JoyReactor (Query.search, %d стр.)...",
-             TOP_COUNT, SEARCH_PAGES)
+    log.info("Ищем Топ-%d лучших YouTube-видео за 14 дней на JoyReactor (postPager ALL, %d стр. × %d тегов)...",
+             TOP_COUNT, PAGES_PER_TAG, len(YOUTUBE_SEARCH_TAGS))
     candidates = fetch_best_youtube_posts(session, history)
     log.info("Найдено подходящих постов: %d", len(candidates))
 
