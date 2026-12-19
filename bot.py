@@ -24,6 +24,10 @@ MAX_AGE_HOURS = 168       # За последние 7 дней (168 часов)
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
+# FIX: пагинация — сколько страниц на тег и сколько постов на странице
+PAGES_PER_TAG = 3         # 3 страницы на каждый тег
+POSTS_PER_PAGE = 10       # JR отдаёт ~10 постов за страницу
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -310,20 +314,10 @@ def fetch_youtube_metadata_fast(video_id):
     return result
 
 
-def fetch_best_youtube_posts(session, history):
-    seen_ids = set()
-    seen_yt_history = set()
-    for x in history:
-        if isinstance(x, dict):
-            if x.get("id"):
-                seen_ids.add(str(x["id"]))
-            if x.get("yt_id"):
-                seen_yt_history.add(str(x["yt_id"]))
-        else:
-            seen_ids.add(str(x))
-
-    base_url = get_base_url()
+def fetch_tag_posts_paginated(session, tag_name, pages=PAGES_PER_TAG):
+    """FIX: забирает несколько страниц постов для одного тега через offset."""
     api_url = get_api_url()
+    all_posts = []
 
     post_fields = """
       id header text rating createdAt nsfw unsafe banned
@@ -337,50 +331,70 @@ def fetch_best_youtube_posts(session, history):
       }
     """
 
-    tag_blocks = []
-    for idx, tag_name in enumerate(YOUTUBE_SEARCH_TAGS):
-        tag_blocks.append(f"""
-        t{idx}: tag(name: "{tag_name}") {{
-          bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
-          goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
-          allPager: postPager(type: ALL) {{ posts {{ {post_fields} }} }}
+    for page in range(pages):
+        offset = page * POSTS_PER_PAGE
+        query = f"""
+        query {{
+          tag(name: "{tag_name}") {{
+            postPager(type: ALL) {{
+              posts(offset: {offset}) {{
+                {post_fields}
+              }}
+            }}
+          }}
         }}
-        """)
+        """
+        try:
+            resp = session.post(api_url, json={"query": query}, timeout=30)
+            if resp.status_code != 200:
+                log.warning("Тег %s, страница %d: HTTP %s", tag_name, page + 1, resp.status_code)
+                break
+            data = resp.json()
+            posts = (
+                data.get("data", {})
+                .get("tag", {})
+                .get("postPager", {})
+                .get("posts", [])
+            )
+            if not posts:
+                break
+            all_posts.extend(posts)
+            time.sleep(0.3)  # пауза между запросами
+        except Exception as e:
+            log.warning("Тег %s, страница %d: ошибка %s", tag_name, page + 1, e)
+            break
 
-    query = f"""
-    query {{
-      mainTag: tag(name: null) {{
-        bestPager: postPager(type: BEST) {{ posts {{ {post_fields} }} }}
-        goodPager: postPager(type: GOOD) {{ posts {{ {post_fields} }} }}
-        allPager: postPager(type: ALL) {{ posts {{ {post_fields} }} }}
-      }}
-      {"".join(tag_blocks)}
-    }}
-    """
+    return all_posts
 
-    resp = session.post(api_url, json={"query": query}, timeout=60)
-    if resp.status_code != 200:
-        log.error("Ошибка JoyReactor API: HTTP %s", resp.status_code)
-        return []
 
-    data = resp.json()
-    if data.get("errors"):
-        log.warning("Предупреждения GraphQL: %s", data["errors"][:2])
+def fetch_best_youtube_posts(session, history):
+    seen_ids = set()
+    seen_yt_history = set()
+    for x in history:
+        if isinstance(x, dict):
+            if x.get("id"):
+                seen_ids.add(str(x["id"]))
+            if x.get("yt_id"):
+                seen_yt_history.add(str(x["yt_id"]))
+        else:
+            seen_ids.add(str(x))
 
+    base_url = get_base_url()
+
+    # FIX: собираем посты по каждому тегу с пагинацией (3 страницы на тег)
     unique_posts = {}
-    root_data = data.get("data") or {}
-    for tag_obj in root_data.values():
-        if not tag_obj:
-            continue
-        for pager_key in ("bestPager", "goodPager", "allPager"):
-            pager = tag_obj.get(pager_key) or {}
-            for p in (pager.get("posts") or []):
-                if p and p.get("id"):
-                    pid = decode_relay_id(p["id"])
-                    if pid not in unique_posts:
-                        unique_posts[pid] = p
+    total_requests = 0
 
-    log.info("Всего проверено уникальных постов: %d", len(unique_posts))
+    for tag_name in YOUTUBE_SEARCH_TAGS:
+        posts = fetch_tag_posts_paginated(session, tag_name, pages=PAGES_PER_TAG)
+        total_requests += PAGES_PER_TAG
+        for p in posts:
+            if p and p.get("id"):
+                pid = decode_relay_id(p["id"])
+                if pid not in unique_posts:
+                    unique_posts[pid] = p
+
+    log.info("Всего проверено уникальных постов: %d (запросов: ~%d)", len(unique_posts), total_requests)
 
     primary_candidates = []
     fallback_candidates = []
@@ -482,7 +496,6 @@ def _try_download_mode(yt_id, output_path, use_cookies):
     if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
         info_opts["cookiefile"] = COOKIES_FILE
 
-    # FIX (Путь B): приоритет строго 720p, чтобы Lolka не сжимала плеер
     dl_opts = {
         **info_opts,
         "format": "bestvideo[height=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=720]+bestaudio/best[height=720]/best",
@@ -580,8 +593,6 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
-        # FIX (Путь C): нормализуем кадр до 1280x720 (16:9) с паддингом,
-        # чтобы плеер в Lolka снова был широким даже для низкого исходника.
         target_w, target_h = 1280, 720
 
         vf_filter = (
@@ -755,7 +766,8 @@ def main():
     else:
         log.warning("Файл cookies.txt не найден!")
 
-    log.info("Ищем Топ-%d лучших YouTube-видео за 7 дней на JoyReactor...", TOP_COUNT)
+    log.info("Ищем Топ-%d лучших YouTube-видео за 7 дней на JoyReactor (пагинация: %d стр. × %d тегов)...",
+             TOP_COUNT, PAGES_PER_TAG, len(YOUTUBE_SEARCH_TAGS))
     candidates = fetch_best_youtube_posts(session, history)
     log.info("Найдено подходящих постов: %d", len(candidates))
 
