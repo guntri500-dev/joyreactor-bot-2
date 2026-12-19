@@ -45,13 +45,10 @@ BANNED_KEYWORDS = [
     "насилие", "драка", "избиение", "суицид", "самоубийство", "травма", "перелом",
     "роскомнадзор", "наркотики", "мефедрон", "закладки", "экстремизм", "терроризм",
     "свастика", "нацизм", "лгбт", "мерзость", "фу бля", "глисты", "паразиты", "гной", "рвота", "фекалии", "говно",
-    # FIX: добавлены бан-теги, которых не было в исходном списке
     "anime adult", "anime ero", "anime ero cosplay", "anime mild ero",
     "эро комиксы", "ero comics", "секретки", "секретный раздел",
 ]
 
-# FIX (пункт 2): расширенный список тегов — больше уникальных постов в выборке.
-# Порог рейтинга НЕ снижен: MIN_RATING=25 / FALLBACK_RATING=10 остаются как были.
 YOUTUBE_SEARCH_TAGS = [
     "youtube", "видео", "игры", "музыка", "трейлер", "юмор", "кино",
     "geek", "анимация", "технологии", "космос", "мультфильмы",
@@ -59,7 +56,6 @@ YOUTUBE_SEARCH_TAGS = [
     "приколы", "мемы", "котики", "животные", "shorts", "short",
     "смешное видео", "клип", "кавер", "cover", "обзор", "интересное",
     "арт", "разное", "песочница",
-    # добавленные теги:
     "видеогифки", "webm", "mp4", "звук", "клипы", "трейлеры",
     "сериалы", "игровые", "летсплей", "стрим", "нарезка",
     "момент", "фрагмент", "запись", "реакция",
@@ -341,8 +337,6 @@ def fetch_best_youtube_posts(session, history):
       }
     """
 
-    # FIX (пункт 1): добавлена лента ALL — больше постов в выборке,
-    # фильтр по рейтингу (10+) всё равно отсекает шлак.
     tag_blocks = []
     for idx, tag_name in enumerate(YOUTUBE_SEARCH_TAGS):
         tag_blocks.append(f"""
@@ -378,7 +372,6 @@ def fetch_best_youtube_posts(session, history):
     for tag_obj in root_data.values():
         if not tag_obj:
             continue
-        # FIX (пункт 1): собираем также allPager
         for pager_key in ("bestPager", "goodPager", "allPager"):
             pager = tag_obj.get(pager_key) or {}
             for p in (pager.get("posts") or []):
@@ -489,9 +482,10 @@ def _try_download_mode(yt_id, output_path, use_cookies):
     if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
         info_opts["cookiefile"] = COOKIES_FILE
 
+    # FIX (Путь B): приоритет строго 720p, чтобы Lolka не сжимала плеер
     dl_opts = {
         **info_opts,
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "format": "bestvideo[height=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=720]+bestaudio/best[height=720]/best",
         "merge_output_format": "mp4",
         "outtmpl": f"{base_name}.%(ext)s",
     }
@@ -586,10 +580,17 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
+        # FIX (Путь C): нормализуем кадр до 1280x720 (16:9) с паддингом,
+        # чтобы плеер в Lolka снова был широким даже для низкого исходника.
+        target_w, target_h = 1280, 720
+
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
             f"crop={w}:{h},setsar=1[thumb];"
-            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)'[outv]"
+            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1[outv]"
         )
 
         cmd = [
@@ -615,7 +616,7 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
 
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            log.info("Оригинальная обложка успешно вклеена на весь кадр в начале видео!")
+            log.info("Обложка вклеена + кадр нормализован до 1280x720!")
             return
     except Exception as e:
         log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
