@@ -65,6 +65,19 @@ YOUTUBE_SEARCH_TAGS = [
     "момент", "фрагмент", "запись", "реакция",
 ]
 
+MEDALS = [
+    {"icon": "🥇", "place": "1-е", "sender": "🥇 Топ-1 • Золото", "color": 0xFFD700},
+    {"icon": "🥈", "place": "2-е", "sender": "🥈 Топ-2 • Серебро", "color": 0xC0C0C0},
+    {"icon": "🥉", "place": "3-е", "sender": "🥉 Топ-3 • Бронза", "color": 0xCD7F32},
+    {"icon": "🏅", "place": "4-е", "sender": "🏅 Топ-4 • Четвёртое место", "color": 0x5865F2},
+    {"icon": "🎖️", "place": "5-е", "sender": "🎖️ Топ-5 • Пятое место", "color": 0x43B581},
+    {"icon": "6️⃣", "place": "6-е", "sender": "6️⃣ Топ-6 • Шестое место", "color": 0x1ABC9C},
+    {"icon": "7️⃣", "place": "7-е", "sender": "7️⃣ Топ-7 • Седьмое место", "color": 0x3498DB},
+    {"icon": "8️⃣", "place": "8-е", "sender": "8️⃣ Топ-8 • Восьмое место", "color": 0x9B59B6},
+    {"icon": "9️⃣", "place": "9-е", "sender": "9️⃣ Топ-9 • Девятое место", "color": 0xE67E22},
+    {"icon": "🔟", "place": "10-е", "sender": "🔟 Топ-10 • Десятое место", "color": 0xE74C3C},
+]
+
 
 def get_base_url():
     host = ".".join(["joyreactor", "cc"])
@@ -690,33 +703,28 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
                 pass
 
 
-def get_rank_badge(rank_index):
-    if rank_index == 0:
-        return "🥇 1 место"
-    if rank_index == 1:
-        return "🥈 2 место"
-    if rank_index == 2:
-        return "🥉 3 место"
-    if rank_index < 10:
-        return f"🔥 #{rank_index + 1}"
-    return f"🎬 #{rank_index + 1}"
+def get_medal_info(rank_index):
+    if rank_index < len(MEDALS):
+        return MEDALS[rank_index]
+    return {
+        "icon": "🎬",
+        "place": f"{rank_index + 1}-е",
+        "sender": f"🎬 Топ-{rank_index + 1} • {rank_index + 1}-е место",
+        "color": 0x95A5A6,
+    }
 
 
-def send_video_to_lolka(file_path, text):
+def send_video_to_lolka(file_path, payload):
     if not WEBHOOK_URL:
         raise ValueError("Секрет LOLKA_WEBHOOK_URL не задан!")
 
     filename = "joyreactor_top.mp4"
-    payload = {
-        "content": text,
-        "flags": 4,
-        "attachments": [
-            {
-                "id": 0,
-                "filename": filename
-            }
-        ]
-    }
+    payload["attachments"] = [
+        {
+            "id": 0,
+            "filename": filename
+        }
+    ]
 
     last_exc = None
     for attempt in range(3):
@@ -782,7 +790,7 @@ def main():
         raw_file = f"raw_{post_id}.mp4"
         final_file = f"final_{post_id}.mp4"
         thumb_file = f"thumb_{post_id}.jpg"
-        badge = get_rank_badge(sent_count)
+        medal = get_medal_info(sent_count)
 
         try:
             # FIX: логируем yt_id, чтобы видеть, что скачивается
@@ -791,7 +799,6 @@ def main():
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
             raw_title = yt_meta.get("title") or item["title"]
             ru_title = translate_to_russian(raw_title)
-            channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
             ok, duration, yt_desc = download_youtube_video(item["yt_id"], raw_file)
 
@@ -818,14 +825,32 @@ def main():
                 tags=item.get("tags", []),
             )
 
-            safe_title = ru_title.replace("[", "(").replace("]", ")")
-            title_link = f"[{safe_title}]({item['jr_url']})"
-            caption_parts = [f"{badge} — 🔗 **{title_link}**{channel_str}"]
-            if ru_desc:
-                caption_parts.append(ru_desc)
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f}")
+            channel_name = yt_meta.get("channel", "").strip()
+            embed_title = f"🔗 {ru_title}"
+            if channel_name:
+                embed_title += f" ({channel_name})"
 
-            send_video_to_lolka(final_file, "\n".join(caption_parts))
+            divider = "─" * 48
+            desc_lines = []
+            if ru_desc:
+                desc_lines.append(ru_desc)
+            desc_lines.append(f"{medal['icon']} **{medal['place']} место**  •  👍 **+{item['rating']:.0f}**  •  🎬 Видео")
+            desc_lines.append(divider)
+
+            payload = {
+                "username": medal["sender"],
+                "avatar_url": get_base_url() + "/favicon.ico",
+                "embeds": [
+                    {
+                        "title": embed_title[:250],
+                        "url": item["jr_url"],
+                        "color": medal["color"],
+                        "description": "\n".join(desc_lines),
+                    }
+                ],
+            }
+
+            send_video_to_lolka(final_file, payload)
             log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
 
             history.append({"id": post_id, "yt_id": item["yt_id"]})
