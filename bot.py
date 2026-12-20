@@ -581,6 +581,65 @@ def has_audio_stream(video_path):
     return bool(data.get("streams"))
 
 
+def prepend_thumbnail_frame(video_path, thumb_path, output_path):
+    """
+    Вклеивает обложку на первый кадр одним проходом (перекодирует всё видео),
+    с аккуратной яркостью (без gamma — чтобы не было «молока»).
+    """
+    if not thumb_path or not os.path.exists(thumb_path):
+        if video_path != output_path:
+            os.rename(video_path, output_path)
+        return
+
+    try:
+        w, h, fps = get_video_stream_props(video_path)
+        has_audio = has_audio_stream(video_path)
+
+        target_w, target_h = 1280, 720
+
+        vf_filter = (
+            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},"
+            f"eq=brightness=0.03:contrast=1.03:saturation=1.06,"
+            f"setsar=1[thumb];"
+            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1[outv]"
+        )
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-loop", "1", "-framerate", "30", "-t", "0.2", "-i", thumb_path,
+            "-filter_complex", vf_filter,
+            "-map", "[outv]",
+        ]
+        if has_audio:
+            cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
+        else:
+            cmd.append("-an")
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "fast",
+            "-crf", "18",
+            "-movflags", "+faststart",
+            output_path
+        ])
+
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+            log.info("Обложка вклеена (brightness=0.03, contrast=1.03, saturation=1.06) + кадр 1280x720!")
+            return
+    except Exception as e:
+        log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
+
+    if video_path != output_path:
+        os.rename(video_path, output_path)
+
+
 def compress_video_to_budget(input_path, output_path, duration):
     """Сжимает видео в 2 прохода до TARGET_SIZE_MB (без обложки)."""
     if os.path.exists(output_path):
@@ -627,114 +686,20 @@ def compress_video_to_budget(input_path, output_path, duration):
                 pass
 
 
-def prepend_thumbnail_segment(video_path, thumb_path, output_path):
-    """
-    Вариант 2: вклеивает обложку в первые ~0.2 сек, перекодируя ТОЛЬКО этот кусок,
-    остальное видео копируется без перекодирования через concat demuxer.
-    """
-    if not thumb_path or not os.path.exists(thumb_path):
-        if video_path != output_path:
-            os.rename(video_path, output_path)
-        return
-
-    tmpdir = tempfile.mkdtemp(prefix="cover_")
-    seg_cover = os.path.join(tmpdir, "seg_cover.mp4")
-    seg_rest = os.path.join(tmpdir, "seg_rest.mp4")
-    concat_txt = os.path.join(tmpdir, "concat.txt")
-
-    try:
-        w, h, fps = get_video_stream_props(video_path)
-        has_audio = has_audio_stream(video_path)
-
-        # 1) Первый сегмент: 0–0.25 сек, с обложкой (яркость/контраст)
-        # ВАЖНО: совпадаем параметры с остальным видео (w, h, fps, sar)
-        vf_cover = (
-            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-            f"crop={w}:{h},"
-            f"eq=gamma=1.18:brightness=0.045:contrast=1.04:saturation=1.12,"
-            f"setsar=1[thumb];"
-            f"[0:v][thumb]overlay=0:0[outv]"
-        )
-        cmd_cover = [
-            "ffmpeg", "-y",
-            "-ss", "0", "-t", "0.25",
-            "-i", video_path,
-            "-loop", "1", "-framerate", "30", "-t", "0.25", "-i", thumb_path,
-            "-filter_complex", vf_cover,
-            "-map", "[outv]",
-        ]
-        if has_audio:
-            cmd_cover.extend(["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"])
-        else:
-            cmd_cover.append("-an")
-        cmd_cover.extend([
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
-            "-crf", "18",
-            "-r", fps,
-            "-movflags", "+faststart",
-            seg_cover
-        ])
-        subprocess.run(cmd_cover, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        # 2) Остаток: с 0.25 сек до конца, без перекодирования
-        cmd_rest = [
-            "ffmpeg", "-y",
-            "-ss", "0.25",
-            "-i", video_path,
-            "-c", "copy",
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            seg_rest
-        ]
-        subprocess.run(cmd_rest, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        # 3) Конкат через concat demuxer
-        with open(concat_txt, "w", encoding="utf-8") as f:
-            f.write(f"file '{seg_cover}'\n")
-            f.write(f"file '{seg_rest}'\n")
-
-        cmd_concat = [
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0", "-i", concat_txt,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            output_path
-        ]
-        subprocess.run(cmd_concat, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            log.info("Обложка вклеена сегментно (первые 0.25 с), остальное скопировано без перекодирования.")
-            return
-    except Exception as e:
-        log.warning("Сегментная вклейка обложки не удалась: %s", e)
-    finally:
-        for p in (seg_cover, seg_rest, concat_txt):
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
-        try:
-            os.rmdir(tmpdir)
-        except Exception:
-            pass
-
-    # fallback: если сегментный способ не сработал — просто копируем видео как есть
-    if video_path != output_path:
-        os.rename(video_path, output_path)
-
-
 def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
-    """Сжимает видео до бюджета, затем вклеивает обложку сегментным способом."""
+    """
+    Вариант 1: сжатие в 2 прохода до бюджета (без обложки),
+    затем вклейка обложки одним проходом (перекодирует уже сжатое видео).
+    """
     compressed = f"compressed_{os.path.basename(output_path)}"
     if os.path.exists(compressed):
         os.remove(compressed)
 
-    # Шаг 1: сжатие без обложки
+    # Шаг 1: сжатие до бюджета
     compress_video_to_budget(input_path, compressed, duration)
 
-    # Шаг 2: вклейка обложки сегментно
-    prepend_thumbnail_segment(compressed, thumb_path, output_path)
+    # Шаг 2: вклейка обложки (один проход, с уже вклеенным бюджетом)
+    prepend_thumbnail_frame(compressed, thumb_path, output_path)
 
     if os.path.exists(compressed):
         try:
@@ -860,7 +825,6 @@ def main():
             if final_size > MAX_FINAL_MB:
                 log.warning("Пост %s вышел за лимит (%.2f МБ > %.2f МБ), пробуем дожать до 23.5 МБ...",
                             post_id, final_size, MAX_FINAL_MB)
-                # Добивочный проход: пережимаем ещё раз до 23.5 МБ (обложка уже вклеена в первых 0.25 с)
                 recompressed = f"recomp_{post_id}.mp4"
                 compress_video_to_budget(final_file, recompressed, duration)
                 os.replace(recompressed, final_file)
