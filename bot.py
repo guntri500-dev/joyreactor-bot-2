@@ -16,7 +16,7 @@ from curl_cffi import requests as cffi_requests
 HISTORY_FILE = "posted_ids.json"
 COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
-TARGET_SIZE_MB = 24.0     # FIX: 24 МБ вместо 20 — меньше потерь яркости при сжатии
+TARGET_SIZE_MB = 24.0     # Цель сжатия
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 25           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
@@ -24,7 +24,6 @@ MAX_AGE_HOURS = 336       # 14 дней
 MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
-# FIX: 5 страниц на тег
 PAGES_PER_TAG = 5
 POSTS_PER_PAGE = 10
 
@@ -80,6 +79,15 @@ def get_yt_watch_url(video_id):
     host = ".".join(["www", "youtube", "com"])
     watch_query = "watch" + chr(63) + "v" + chr(61) + video_id
     return "https:" + "/" + "/" + host + "/" + watch_query
+
+
+def format_duration(seconds):
+    s = int(round(float(seconds or 0)))
+    if s <= 0:
+        return ""
+    if s >= 3600:
+        return f"{s // 3600}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+    return f"{s // 60}:{s % 60:02d}"
 
 
 def decode_relay_id(relay_id):
@@ -484,8 +492,6 @@ def download_youtube_thumbnail(yt_id, thumb_path):
 
 def _try_download_mode(yt_id, output_path, use_cookies):
     base_name = os.path.splitext(output_path)[0]
-
-    # FIX: прямой URL вместо ytsearch1 — исключает «левый ролик»
     search_query = get_yt_watch_url(yt_id)
 
     info_opts = {
@@ -595,7 +601,7 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
 
         target_w, target_h = 1280, 720
 
-        # FIX: eq только для кадра обложки — чуть сочнее цвета
+        # Возвращаем eq как было в рабочем скрипте
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
             f"crop={w}:{h},eq=contrast=1.05:saturation=1.10,setsar=1[thumb];"
@@ -621,7 +627,6 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-preset", "fast",
-            # FIX: crf 18 вместо 22 — обложка сохраняется ярче
             "-crf", "18",
             "-movflags", "+faststart",
             output_path
@@ -785,7 +790,6 @@ def main():
         badge = get_rank_badge(sent_count)
 
         try:
-            # FIX: логируем yt_id, чтобы видеть, что скачивается
             log.info("[%d/%d] Обрабатываем пост %s (yt_id=%s, рейтинг +%.0f)...",
                      sent_count + 1, TOP_COUNT, post_id, item["yt_id"], item["rating"])
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
@@ -823,7 +827,12 @@ def main():
             caption_parts = [f"{badge} — 🔗 **{title_link}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f}")
+
+            rating_line = f"⭐ Рейтинг: +{item['rating']:.0f}"
+            dur_str = format_duration(duration)
+            if dur_str:
+                rating_line += f" | ⏱️ {dur_str}"
+            caption_parts.append(rating_line)
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
