@@ -818,11 +818,12 @@ def main():
                 tags=item.get("tags", []),
             )
 
-            jr_link = "🔗 [Пост]" + chr(40) + chr(60) + item["jr_url"] + chr(62) + chr(41)
-            caption_parts = [f"{badge} — **{ru_title}**{channel_str}"]
+            safe_title = ru_title.replace("[", "(").replace("]", ")")
+            title_link = f"[{safe_title}]({item['jr_url']})"
+            caption_parts = [f"{badge} — 🔗 **{title_link}**{channel_str}"]
             if ru_desc:
                 caption_parts.append(ru_desc)
-            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f} | {jr_link}")
+            caption_parts.append(f"⭐ Рейтинг: +{item['rating']:.0f}")
 
             send_video_to_lolka(final_file, "\n".join(caption_parts))
             log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
