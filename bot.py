@@ -16,15 +16,15 @@ from curl_cffi import requests as cffi_requests
 HISTORY_FILE = "posted_ids.json"
 COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
-TARGET_SIZE_MB = 24.0     # FIX: 24 МБ вместо 20 — меньше потерь яркости при сжатии
-TOP_COUNT = 12            # Сколько видео отправлять за один раз
-MIN_RATING = 25           # Основной порог рейтинга поста
-FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
-MAX_AGE_HOURS = 336       # 14 дней
-MAX_DESC_LENGTH = 130     # Лимит авто-описания к видео на русском (не более 130 символов)
+TARGET_SIZE_MB = 23.8     # Цель сжатия (запас под обложку и контейнер)
+MAX_FINAL_MB = 24.9       # Жёсткий предел итогового файла
+TOP_COUNT = 12
+MIN_RATING = 25
+FALLBACK_RATING = 10
+MAX_AGE_HOURS = 336
+MAX_DESC_LENGTH = 130
 WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
-# FIX: 5 страниц на тег
 PAGES_PER_TAG = 5
 POSTS_PER_PAGE = 10
 
@@ -484,8 +484,6 @@ def download_youtube_thumbnail(yt_id, thumb_path):
 
 def _try_download_mode(yt_id, output_path, use_cookies):
     base_name = os.path.splitext(output_path)[0]
-
-    # FIX: прямой URL вместо ytsearch1 — исключает «левый ролик»
     search_query = get_yt_watch_url(yt_id)
 
     info_opts = {
@@ -583,73 +581,15 @@ def has_audio_stream(video_path):
     return bool(data.get("streams"))
 
 
-def prepend_thumbnail_frame(video_path, thumb_path, output_path):
-    if not thumb_path or not os.path.exists(thumb_path):
-        if video_path != output_path:
-            os.rename(video_path, output_path)
-        return
+def compress_video_to_budget(input_path, output_path, duration):
+    """Сжимает видео в 2 прохода до TARGET_SIZE_MB (без обложки)."""
+    if os.path.exists(output_path):
+        os.remove(output_path)
 
-    try:
-        w, h, fps = get_video_stream_props(video_path)
-        has_audio = has_audio_stream(video_path)
-
-        target_w, target_h = 1280, 720
-
-        # FIX: eq только для кадра обложки — чуть сочнее цвета
-        vf_filter = (
-            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-            f"crop={w}:{h},eq=contrast=1.05:saturation=1.10,setsar=1[thumb];"
-            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
-            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
-            f"setsar=1[outv]"
-        )
-
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,
-            "-loop", "1", "-framerate", "30", "-t", "0.2", "-i", thumb_path,
-            "-filter_complex", vf_filter,
-            "-map", "[outv]",
-        ]
-        if has_audio:
-            cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
-        else:
-            cmd.append("-an")
-
-        cmd.extend([
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "fast",
-            # FIX: crf 18 вместо 22 — обложка сохраняется ярче
-            "-crf", "18",
-            "-movflags", "+faststart",
-            output_path
-        ])
-
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            log.info("Обложка вклеена (crf=18, eq) + кадр нормализован до 1280x720!")
-            return
-    except Exception as e:
-        log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
-
-    if video_path != output_path:
-        os.rename(video_path, output_path)
-
-
-def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
-    temp_with_cover = f"temp_cover_{os.path.basename(output_path)}"
-    for f in (output_path, temp_with_cover):
-        if os.path.exists(f):
-            os.remove(f)
-
-    prepend_thumbnail_frame(input_path, thumb_path, temp_with_cover)
-
-    raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
+    raw_size_mb = os.path.getsize(input_path) / (1024 * 1024)
     if raw_size_mb <= TARGET_SIZE_MB:
-        log.info("Файл с превью весит %.2f МБ (<= %.2f МБ), отправляем без пережатия.", raw_size_mb, TARGET_SIZE_MB)
-        os.rename(temp_with_cover, output_path)
+        log.info("Файл весит %.2f МБ (<= %.2f МБ), сжатие не требуется.", raw_size_mb, TARGET_SIZE_MB)
+        os.rename(input_path, output_path)
         return
 
     log.info("Файл весит %.2f МБ, сжимаем в 2 прохода до %.2f МБ...", raw_size_mb, TARGET_SIZE_MB)
@@ -662,13 +602,13 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
     passlog_base = os.path.join(tempfile.gettempdir(), f"ffpass_{os.getpid()}_{int(time.time())}")
 
     pass1 = [
-        "ffmpeg", "-y", "-i", temp_with_cover,
+        "ffmpeg", "-y", "-i", input_path,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
         "-vf", scale_filter, "-pass", "1", "-passlogfile", passlog_base,
         "-an", "-f", "null", os.devnull
     ]
     pass2 = [
-        "ffmpeg", "-y", "-i", temp_with_cover,
+        "ffmpeg", "-y", "-i", input_path,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
         "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
         "-vf", scale_filter, "-pass", "2", "-passlogfile", passlog_base,
@@ -678,9 +618,6 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
     subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    if os.path.exists(temp_with_cover):
-        os.remove(temp_with_cover)
-
     for suffix in ("-0.log", "-0.log.mbtree"):
         p = passlog_base + suffix
         if os.path.exists(p):
@@ -688,6 +625,122 @@ def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
                 os.remove(p)
             except Exception:
                 pass
+
+
+def prepend_thumbnail_segment(video_path, thumb_path, output_path):
+    """
+    Вариант 2: вклеивает обложку в первые ~0.2 сек, перекодируя ТОЛЬКО этот кусок,
+    остальное видео копируется без перекодирования через concat demuxer.
+    """
+    if not thumb_path or not os.path.exists(thumb_path):
+        if video_path != output_path:
+            os.rename(video_path, output_path)
+        return
+
+    tmpdir = tempfile.mkdtemp(prefix="cover_")
+    seg_cover = os.path.join(tmpdir, "seg_cover.mp4")
+    seg_rest = os.path.join(tmpdir, "seg_rest.mp4")
+    concat_txt = os.path.join(tmpdir, "concat.txt")
+
+    try:
+        w, h, fps = get_video_stream_props(video_path)
+        has_audio = has_audio_stream(video_path)
+
+        # 1) Первый сегмент: 0–0.25 сек, с обложкой (яркость/контраст)
+        # ВАЖНО: совпадаем параметры с остальным видео (w, h, fps, sar)
+        vf_cover = (
+            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},"
+            f"eq=gamma=1.18:brightness=0.045:contrast=1.04:saturation=1.12,"
+            f"setsar=1[thumb];"
+            f"[0:v][thumb]overlay=0:0[outv]"
+        )
+        cmd_cover = [
+            "ffmpeg", "-y",
+            "-ss", "0", "-t", "0.25",
+            "-i", video_path,
+            "-loop", "1", "-framerate", "30", "-t", "0.25", "-i", thumb_path,
+            "-filter_complex", vf_cover,
+            "-map", "[outv]",
+        ]
+        if has_audio:
+            cmd_cover.extend(["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"])
+        else:
+            cmd_cover.append("-an")
+        cmd_cover.extend([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
+            "-crf", "18",
+            "-r", fps,
+            "-movflags", "+faststart",
+            seg_cover
+        ])
+        subprocess.run(cmd_cover, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 2) Остаток: с 0.25 сек до конца, без перекодирования
+        cmd_rest = [
+            "ffmpeg", "-y",
+            "-ss", "0.25",
+            "-i", video_path,
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+            seg_rest
+        ]
+        subprocess.run(cmd_rest, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 3) Конкат через concat demuxer
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            f.write(f"file '{seg_cover}'\n")
+            f.write(f"file '{seg_rest}'\n")
+
+        cmd_concat = [
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0", "-i", concat_txt,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            output_path
+        ]
+        subprocess.run(cmd_concat, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+            log.info("Обложка вклеена сегментно (первые 0.25 с), остальное скопировано без перекодирования.")
+            return
+    except Exception as e:
+        log.warning("Сегментная вклейка обложки не удалась: %s", e)
+    finally:
+        for p in (seg_cover, seg_rest, concat_txt):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        try:
+            os.rmdir(tmpdir)
+        except Exception:
+            pass
+
+    # fallback: если сегментный способ не сработал — просто копируем видео как есть
+    if video_path != output_path:
+        os.rename(video_path, output_path)
+
+
+def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
+    """Сжимает видео до бюджета, затем вклеивает обложку сегментным способом."""
+    compressed = f"compressed_{os.path.basename(output_path)}"
+    if os.path.exists(compressed):
+        os.remove(compressed)
+
+    # Шаг 1: сжатие без обложки
+    compress_video_to_budget(input_path, compressed, duration)
+
+    # Шаг 2: вклейка обложки сегментно
+    prepend_thumbnail_segment(compressed, thumb_path, output_path)
+
+    if os.path.exists(compressed):
+        try:
+            os.remove(compressed)
+        except Exception:
+            pass
 
 
 def get_rank_badge(rank_index):
@@ -785,7 +838,6 @@ def main():
         badge = get_rank_badge(sent_count)
 
         try:
-            # FIX: логируем yt_id, чтобы видеть, что скачивается
             log.info("[%d/%d] Обрабатываем пост %s (yt_id=%s, рейтинг +%.0f)...",
                      sent_count + 1, TOP_COUNT, post_id, item["yt_id"], item["rating"])
             yt_meta = fetch_youtube_metadata_fast(item["yt_id"])
@@ -802,12 +854,21 @@ def main():
 
             has_thumb = download_youtube_thumbnail(item["yt_id"], thumb_file)
             prepare_video_for_lolka(raw_file, final_file, duration, thumb_file if has_thumb else None)
+
             final_size = os.path.getsize(final_file) / (1024 * 1024)
 
-            if final_size > 24.5:
-                log.warning("Пост %s слишком тяжелый после сжатия (%.2f МБ), пропускаем.",
-                            post_id, final_size)
-                continue
+            if final_size > MAX_FINAL_MB:
+                log.warning("Пост %s вышел за лимит (%.2f МБ > %.2f МБ), пробуем дожать до 23.5 МБ...",
+                            post_id, final_size, MAX_FINAL_MB)
+                # Добивочный проход: пережимаем ещё раз до 23.5 МБ (обложка уже вклеена в первых 0.25 с)
+                recompressed = f"recomp_{post_id}.mp4"
+                compress_video_to_budget(final_file, recompressed, duration)
+                os.replace(recompressed, final_file)
+                final_size = os.path.getsize(final_file) / (1024 * 1024)
+                if final_size > MAX_FINAL_MB:
+                    log.warning("Пост %s всё ещё > %.2f МБ (%.2f МБ), пропускаем.",
+                                post_id, MAX_FINAL_MB, final_size)
+                    continue
 
             ru_desc = build_russian_summary(
                 yt_title=raw_title,
@@ -837,8 +898,8 @@ def main():
             log.error("Ошибка при обработке поста %s: %s", post_id, e)
         finally:
             for f in (raw_file, final_file, thumb_file,
-                      f"temp_cover_{final_file}",
-                      "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
+                      f"compressed_{os.path.basename(final_file)}",
+                      f"recomp_{post_id}.mp4"):
                 if os.path.exists(f):
                     try:
                         os.remove(f)
