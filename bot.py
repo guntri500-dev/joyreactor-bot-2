@@ -109,6 +109,88 @@ def write_netscape_cookies(raw_cookies, filepath):
     return True
 
 
+def extract_posts_from_next_data(html, seen_in_run):
+    results = []
+    soup = BeautifulSoup(html, "html.parser")
+    script_tag = soup.find("script", id="__NEXT_DATA__")
+    if not script_tag or not script_tag.string:
+        return results
+
+    try:
+        data = json.loads(script_tag.string)
+    except Exception as e:
+        logging.warning(f"Ошибка парсинга __NEXT_DATA__: {e}")
+        return results
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "id" in node and ("attributes" in node or "rating" in node):
+                pid = str(node.get("id", ""))
+                if pid.isdigit() and pid not in seen_in_run:
+                    yt_id = None
+                    attrs = node.get("attributes") or []
+                    if isinstance(attrs, list):
+                        for attr in attrs:
+                            if not isinstance(attr, dict):
+                                continue
+                            val = str(attr.get("value") or "")
+                            m = re.search(
+                                r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/|^)([A-Za-z0-9_-]{11})(?:$|[?&/\x22\x27])',
+                                val
+                            )
+                            if m and (
+                                "youtube" in val.lower()
+                                or "youtu.be" in val.lower()
+                                or str(attr.get("type", "")).upper() == "YOUTUBE"
+                            ):
+                                yt_id = m.group(1)
+                                break
+                    if not yt_id:
+                        txt_all = str(node.get("text") or "")
+                        m = re.search(
+                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})',
+                            txt_all
+                        )
+                        if m:
+                            yt_id = m.group(1)
+
+                    if yt_id:
+                        seen_in_run.add(pid)
+                        raw_text = str(node.get("text") or "")
+                        title = re.sub(r"<[^>]+>", " ", raw_text).strip()
+                        title = re.sub(r"\s+", " ", title)
+                        if len(title) > 250:
+                            title = title[:247] + "..."
+                        tags = []
+                        for t in (node.get("tags") or []):
+                            if isinstance(t, dict):
+                                tname = t.get("name") or t.get("seoName")
+                                if tname and str(tname).lower() != "youtube":
+                                    tags.append(str(tname))
+                        try:
+                            rating = float(node.get("rating") or 0)
+                        except (ValueError, TypeError):
+                            rating = 0.0
+
+                        results.append({
+                            "post_id": pid,
+                            "yt_id": yt_id,
+                            "rating": rating,
+                            "title": title,
+                            "tags": tags[:6],
+                            "post_url": f"https://joyreactor.cc/post/{pid}"
+                        })
+
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return results
+
+
 def fetch_joyreactor_posts(session):
     posts = []
     seen_in_run = set()
@@ -127,14 +209,20 @@ def fetch_joyreactor_posts(session):
                 continue
 
             html = resp.text
+
+            # 1. Пробуем извлечь посты из встроенного JSON Next.js (__NEXT_DATA__)
+            next_posts = extract_posts_from_next_data(html, seen_in_run)
+            if next_posts:
+                logging.info(f"Извлечено постов с YouTube из __NEXT_DATA__ ({url}): {len(next_posts)}")
+                posts.extend(next_posts)
+                time.sleep(1.5)
+                continue
+
+            # 2. Классический HTML-парсинг (на случай старой разметки)
             soup = BeautifulSoup(html, "html.parser")
             containers = soup.find_all("div", class_="postContainer")
             if not containers:
                 containers = soup.find_all("div", id=re.compile(r"^postContainer\d+$"))
-
-            if not containers:
-                title_tag = soup.title.get_text(strip=True) if soup.title else "без заголовка"
-                logging.warning(f"Контейнеры постов не найдены на {url} (title: {title_tag}, длина HTML: {len(html)})")
 
             for post in containers:
                 post_id_raw = post.get("id", "")
@@ -221,106 +309,8 @@ def fetch_joyreactor_posts(session):
 
             time.sleep(1.5)
 
-    if not posts:
-        logging.info("Пробуем получить посты через GraphQL API JoyReactor...")
-        gql_posts = fetch_joyreactor_graphql(session)
-        posts.extend(gql_posts)
-
     posts.sort(key=lambda x: x["rating"], reverse=True)
     return posts
-
-
-def fetch_joyreactor_graphql(session):
-    results = []
-    seen = set()
-    gql_url = "https://api.joyreactor.cc/graphql"
-    query = """
-    query TagPage($name: String!, $page: Int, $type: PostLineType) {
-      tag(name: $name) {
-        postPager(type: $type) {
-          posts(page: $page) {
-            id
-            rating
-            text
-            tags { name }
-            attributes {
-              __typename
-              ... on AttributeEmbed { value type }
-              ... on AttributePicture { image { id } }
-            }
-          }
-        }
-      }
-    }
-    """
-    headers = {
-        "Content-Type": "application/json",
-        "Origin": "https://joyreactor.cc",
-        "Referer": "https://joyreactor.cc/tag/YouTube/best"
-    }
-
-    for line_type in ["BEST", "NEW"]:
-        for page in range(1, 4):
-            payload = {
-                "query": query,
-                "variables": {"name": "YouTube", "page": page, "type": line_type}
-            }
-            try:
-                resp = session.post(gql_url, json=payload, headers=headers, timeout=30)
-                if resp.status_code != 200:
-                    logging.warning(f"GraphQL HTTP {resp.status_code} ({line_type}, стр. {page})")
-                    continue
-                data = resp.json()
-                tag_data = (data.get("data") or {}).get("tag")
-                if not tag_data:
-                    continue
-                raw_posts = ((tag_data.get("postPager") or {}).get("posts")) or []
-                for p in raw_posts:
-                    pid = str(p.get("id", ""))
-                    if not pid or pid in seen:
-                        continue
-                    yt_id = None
-                    for attr in (p.get("attributes") or []):
-                        val = str(attr.get("value") or "")
-                        m = re.search(
-                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/|^)([A-Za-z0-9_-]{11})(?:$|[?&/\x22\x27])',
-                            val
-                        )
-                        if m and ("youtube" in val.lower() or "youtu.be" in val.lower() or attr.get("type") == "YOUTUBE"):
-                            yt_id = m.group(1)
-                            break
-                    if not yt_id:
-                        txt_all = str(p.get("text") or "")
-                        m = re.search(
-                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})',
-                            txt_all
-                        )
-                        if m:
-                            yt_id = m.group(1)
-                    if not yt_id:
-                        continue
-
-                    seen.add(pid)
-                    title = re.sub(r"<[^>]+>", " ", str(p.get("text") or "")).strip()
-                    title = re.sub(r"\s+", " ", title)
-                    if len(title) > 250:
-                        title = title[:247] + "..."
-                    tags = [
-                        t.get("name") for t in (p.get("tags") or [])
-                        if t.get("name") and t.get("name").lower() != "youtube"
-                    ][:6]
-                    results.append({
-                        "post_id": pid,
-                        "yt_id": yt_id,
-                        "rating": float(p.get("rating") or 0),
-                        "title": title,
-                        "tags": tags,
-                        "post_url": f"https://joyreactor.cc/post/{pid}"
-                    })
-            except Exception as e:
-                logging.warning(f"Ошибка GraphQL ({line_type}, стр. {page}): {e}")
-            time.sleep(1.0)
-    return results
 
 
 def clean_work_dir():
