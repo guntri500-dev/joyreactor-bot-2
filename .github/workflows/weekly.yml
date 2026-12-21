@@ -2,7 +2,7 @@ name: Weekly JoyReactor Top 12 to Lolka
 
 on:
   schedule:
-    - cron: '37 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -11,6 +11,7 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
 
     steps:
       - name: Скачивание репозитория
@@ -30,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install --upgrade "yt-dlp[default]" requests curl_cffi  deep-translator
+          pip install --upgrade "yt-dlp[default]" requests curl_cffi
 
       - name: Создание файла куков
         env:
