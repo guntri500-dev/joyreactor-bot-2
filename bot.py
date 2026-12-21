@@ -8,6 +8,7 @@ import shutil
 import logging
 import subprocess
 import requests
+from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
 
 logging.basicConfig(
@@ -458,8 +459,7 @@ def main():
     posted_ids = load_posted_ids()
     logging.info(f"В базе уже {len(posted_ids)} отправленных постов.")
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    session = cffi_requests.Session(impersonate="chrome")
     cookies_dict = parse_cookies_dict(JR_COOKIES)
     if cookies_dict:
         session.cookies.update(cookies_dict)
