@@ -64,11 +64,29 @@ def parse_cookies_dict(raw_cookies):
     cookies = {}
     if not raw_cookies:
         return cookies
-    for item in raw_cookies.split(";"):
+
+    if raw_cookies.lstrip().startswith("# Netscape HTTP Cookie File") or "\t" in raw_cookies:
+        for line in raw_cookies.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                k = re.sub(r"[\r\n\x00-\x1f]", "", parts[5]).strip()
+                v = re.sub(r"[\r\n\x00-\x1f]", "", parts[6]).strip()
+                if k and v:
+                    cookies[k] = v
+        return cookies
+
+    clean_raw = re.sub(r"[\r\n\x00-\x1f]", "", raw_cookies)
+    for item in clean_raw.split(";"):
         item = item.strip()
         if "=" in item:
             k, v = item.split("=", 1)
-            cookies[k.strip()] = v.strip()
+            k = k.strip()
+            v = v.strip()
+            if k and v:
+                cookies[k] = v
     return cookies
 
 
@@ -356,7 +374,6 @@ def upload_to_tmpfiles(filepath):
         payload = resp.json()
         raw_url = payload.get("data", {}).get("url", "")
         if raw_url.startswith("http"):
-            # Превращаем страницу просмотра в прямую ссылку /dl/ для встроенного плеера
             direct_url = raw_url.replace("http://", "https://").replace(
                 "tmpfiles.org/", "tmpfiles.org/dl/", 1
             )
