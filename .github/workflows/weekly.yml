@@ -1,6 +1,8 @@
-name: Weekly JoyReactor Top 12 to Lolka
+name: Daily Kinoman to Lolka
 
 on:
+  schedule:
+    - cron: '0 10 * * *'   # каждый день в 10:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -9,8 +11,6 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-
     steps:
       - name: Скачивание репозитория
         uses: actions/checkout@v6
@@ -20,26 +20,38 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Установка Deno (JS-движок для yt-dlp)
+      - name: Установка Deno (JS runtime для yt-dlp)
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Установка FFmpeg и библиотек
+      - name: Установка FFmpeg и зависимостей
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install -r requirements.txt
+          pip install --upgrade pip
+          pip install -U "yt-dlp[default]" requests deep-translator
 
-      - name: Запуск парсера и отправка в Лолку
+      - name: Создание файла cookies.txt
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: printf "%s\n" "$YT_COOKIES" > cookies.txt
+
+      - name: Run python bot.py
         env:
           LOLKA_WEBHOOK_URL: ${{ secrets.LOLKA_WEBHOOK_URL }}
-          JR_COOKIES: ${{ secrets.JR_COOKIES }}
         run: python bot.py
 
-      - name: Сохранение списка отправленных постов
+      - name: Удаление cookies.txt
+        if: always()
+        run: rm -f cookies.txt
+
+      - name: Сохранение posted_ids.json
+        if: always()
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add posted_ids.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список постов" && git push)
+          git diff --staged --quiet || git commit -m "Update posted_ids.json"
+          git pull --rebase origin main
+          git push
