@@ -2,7 +2,7 @@ name: Weekly JoyReactor Top 12 to Lolka
 
 on:
   schedule:
-    - cron: '0 12 * * 1'
+    - cron: '37 * * * *'
   workflow_dispatch:
 
 permissions:
