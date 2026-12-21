@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime
 import requests
@@ -16,7 +15,7 @@ from curl_cffi import requests as cffi_requests
 HISTORY_FILE = "posted_ids.json"
 COOKIES_FILE = "cookies.txt"
 MAX_DURATION = 600        # Максимум 10 минут (600 секунд)
-TARGET_SIZE_MB = 24.0     # Цель сжатия
+MAX_CATBOX_MB = 195.0     # Безопасный лимит Catbox.moe (строго до 200 МБ)
 TOP_COUNT = 12            # Сколько видео отправлять за один раз
 MIN_RATING = 25           # Основной порог рейтинга поста
 FALLBACK_RATING = 10      # Запасной порог рейтинга (от 10+)
@@ -26,6 +25,13 @@ WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
 
 PAGES_PER_TAG = 5
 POSTS_PER_PAGE = 10
+
+# Каскад качества: от 1080p вниз до 480p, если файл не влезает в 200 МБ
+QUALITY_LADDER = [
+    ("1080p", "bestvideo[height=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=1080]+bestaudio/best[height=1080]"),
+    ("720p", "bestvideo[height=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=720]+bestaudio/best[height=720]"),
+    ("480p", "bestvideo[height=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=480]+bestaudio/best[height=480]/best[height<=480]"),
+]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -490,9 +496,23 @@ def download_youtube_thumbnail(yt_id, thumb_path):
     return False
 
 
-def _try_download_mode(yt_id, output_path, use_cookies):
+def _cleanup_temp_media(base_name):
+    for ext in ("mp4", "mkv", "webm", "m4a", "part"):
+        p = f"{base_name}.{ext}"
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def _try_download_quality(yt_id, output_path, format_str, use_cookies):
     base_name = os.path.splitext(output_path)[0]
-    search_query = get_yt_watch_url(yt_id)
+    _cleanup_temp_media(base_name)
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    watch_url = get_yt_watch_url(yt_id)
 
     info_opts = {
         "quiet": True,
@@ -504,54 +524,69 @@ def _try_download_mode(yt_id, output_path, use_cookies):
 
     dl_opts = {
         **info_opts,
-        "format": "bestvideo[height=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=720]+bestaudio/best[height=720]/best",
+        "format": format_str,
         "merge_output_format": "mp4",
         "outtmpl": f"{base_name}.%(ext)s",
     }
 
     with yt_dlp.YoutubeDL(dl_opts) as ydl:
-        info = ydl.extract_info(search_query, download=True)
+        info = ydl.extract_info(watch_url, download=True)
         entries = info.get("entries") or [info]
         entry = entries[0] if entries else {}
         duration = float(entry.get("duration") or 0)
         yt_desc = clean_youtube_description(entry.get("description") or "")
 
     if duration > MAX_DURATION:
-        for ext in ("mp4", "mkv", "webm"):
-            p = f"{base_name}.{ext}"
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
-        return False, duration, yt_desc
+        _cleanup_temp_media(base_name)
+        return False, duration, yt_desc, True
 
     expected_mp4 = f"{base_name}.mp4"
     if os.path.exists(expected_mp4) and os.path.getsize(expected_mp4) > 20000:
         if expected_mp4 != output_path:
             os.rename(expected_mp4, output_path)
-        return True, duration, yt_desc
+        return True, duration, yt_desc, False
 
-    return False, 0.0, yt_desc
+    return False, 0.0, yt_desc, False
 
 
-def download_youtube_video(yt_id, output_path):
-    modes = []
+def download_video_adaptive(yt_id, output_path):
+    """
+    Скачивает видео по каскаду: 1080p -> 720p -> 480p.
+    Если файл превышает MAX_CATBOX_MB (195 МБ), удаляет его и пробует качество ниже.
+    """
+    cookie_modes = []
     if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
-        modes.append(("с куками", True))
-    modes.append(("без куков", False))
+        cookie_modes.append(("с куками", True))
+    cookie_modes.append(("без куков", False))
 
-    for label, use_cookies in modes:
-        try:
-            ok, duration, yt_desc = _try_download_mode(yt_id, output_path, use_cookies)
-            if ok:
-                return True, duration, yt_desc
-            if duration > MAX_DURATION:
-                return False, duration, yt_desc
-        except Exception as e:
-            log.warning("Попытка (%s) для %s не удалась: %s", label, yt_id, e)
+    for q_label, fmt in QUALITY_LADDER:
+        for c_label, use_cookies in cookie_modes:
+            try:
+                log.info("Пробуем скачать %s в качестве %s (%s)...", yt_id, q_label, c_label)
+                ok, duration, yt_desc, too_long = _try_download_quality(
+                    yt_id, output_path, fmt, use_cookies
+                )
+                if too_long:
+                    log.warning("Видео %s длиннее %d сек (%.0f сек), пропускаем пост.", yt_id, MAX_DURATION, duration)
+                    return False, duration, yt_desc, ""
 
-    return False, 0.0, ""
+                if ok and os.path.exists(output_path):
+                    size_mb = os.path.getsize(output_path) / (1024 * 1024)
+                    if size_mb <= MAX_CATBOX_MB:
+                        log.info("Успех! Скачано в %s (%.2f МБ <= %.0f МБ).", q_label, size_mb, MAX_CATBOX_MB)
+                        return True, duration, yt_desc, q_label
+                    else:
+                        log.warning(
+                            "Файл в %s весит %.2f МБ (> %.0f МБ лимита Catbox). Пробуем качество ниже...",
+                            q_label, size_mb, MAX_CATBOX_MB
+                        )
+                        os.remove(output_path)
+                        break  # переходим к следующему (более низкому) разрешению в QUALITY_LADDER
+            except Exception as e:
+                log.warning("Не удалось скачать %s в %s (%s): %s", yt_id, q_label, c_label, e)
+
+    log.warning("Видео %s не влезло в %.0f МБ даже на минимальном качестве (или недоступно). Пост в топку.", yt_id, MAX_CATBOX_MB)
+    return False, 0.0, "", ""
 
 
 def get_video_stream_props(video_path):
@@ -566,10 +601,10 @@ def get_video_stream_props(video_path):
     data = json.loads(res.stdout or "{}")
     streams = data.get("streams") or []
     if not streams:
-        return 1280, 720, "30/1"
+        return 1920, 1080, "30/1"
     st = streams[0]
-    w = int(st.get("width") or 1280)
-    h = int(st.get("height") or 720)
+    w = int(st.get("width") or 1920)
+    h = int(st.get("height") or 1080)
     fps = str(st.get("r_frame_rate") or "30/1")
     if fps == "0/0":
         fps = "30/1"
@@ -599,15 +634,10 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
         w, h, fps = get_video_stream_props(video_path)
         has_audio = has_audio_stream(video_path)
 
-        target_w, target_h = 1280, 720
-
-        # Возвращаем eq как было в рабочем скрипте
         vf_filter = (
             f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
             f"crop={w}:{h},eq=contrast=1.05:saturation=1.10,setsar=1[thumb];"
             f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
-            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"setsar=1[outv]"
         )
 
@@ -627,72 +657,64 @@ def prepend_thumbnail_frame(video_path, thumb_path, output_path):
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-preset", "fast",
-            "-crf", "18",
+            "-crf", "19",
             "-movflags", "+faststart",
             output_path
         ])
 
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
-            log.info("Обложка вклеена (crf=18, eq) + кадр нормализован до 1280x720!")
-            return
+            new_size_mb = os.path.getsize(output_path) / (1024 * 1024)
+            if new_size_mb <= MAX_CATBOX_MB:
+                log.info("Обложка вклеена в исходном разрешении %dx%d (%.2f МБ)!", w, h, new_size_mb)
+                return
+            else:
+                log.warning("После вклейки обложки размер стал %.2f МБ (> %.0f МБ), оставляем оригинал без вклейки.", new_size_mb, MAX_CATBOX_MB)
+                os.remove(output_path)
     except Exception as e:
-        log.warning("Ошибка при вклейке обложки на первый кадр: %s", e)
+        log.warning("Ошибка при вклейке обложки: %s", e)
 
-    if video_path != output_path:
+    if video_path != output_path and os.path.exists(video_path):
         os.rename(video_path, output_path)
 
 
-def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
-    temp_with_cover = f"temp_cover_{os.path.basename(output_path)}"
-    for f in (output_path, temp_with_cover):
-        if os.path.exists(f):
-            os.remove(f)
+def upload_to_catbox(file_path):
+    """
+    Загружает MP4-файл на Catbox.moe и возвращает прямую ссылку на видео.
+    """
+    size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    if size_mb > 199.5:
+        raise ValueError(f"Файл слишком большой для Catbox ({size_mb:.2f} МБ)")
 
-    prepend_thumbnail_frame(input_path, thumb_path, temp_with_cover)
+    catbox_url = "https://catbox.moe/user/api.php"
+    last_exc = None
 
-    raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
-    if raw_size_mb <= TARGET_SIZE_MB:
-        log.info("Файл с превью весит %.2f МБ (<= %.2f МБ), отправляем без пережатия.", raw_size_mb, TARGET_SIZE_MB)
-        os.rename(temp_with_cover, output_path)
-        return
+    for attempt in range(3):
+        try:
+            log.info("Загружаем файл (%.2f МБ) на Catbox.moe (попытка %d/3)...", size_mb, attempt + 1)
+            with open(file_path, "rb") as f:
+                files = {
+                    "fileToUpload": ("video.mp4", f, "video/mp4")
+                }
+                data = {
+                    "reqtype": "fileupload"
+                }
+                resp = requests.post(catbox_url, data=data, files=files, timeout=300)
 
-    log.info("Файл весит %.2f МБ, сжимаем в 2 прохода до %.2f МБ...", raw_size_mb, TARGET_SIZE_MB)
-    audio_bitrate = 48
-    target_total_bitrate = (TARGET_SIZE_MB * 8192) / max(duration, 1.0) * 0.92
-    video_bitrate = max(int(target_total_bitrate - audio_bitrate), 180)
+            if resp.status_code == 200:
+                link = resp.text.strip()
+                if link.startswith("https://") and link.endswith(".mp4"):
+                    return link
+                raise ValueError(f"Неожиданный ответ Catbox: {link[:120]}")
+            else:
+                raise RuntimeError(f"Catbox HTTP {resp.status_code}: {resp.text[:120]}")
+        except Exception as e:
+            last_exc = e
+            log.warning("Ошибка загрузки на Catbox (попытка %d/3): %s", attempt + 1, e)
+            if attempt < 2:
+                time.sleep(5)
 
-    scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
-
-    passlog_base = os.path.join(tempfile.gettempdir(), f"ffpass_{os.getpid()}_{int(time.time())}")
-
-    pass1 = [
-        "ffmpeg", "-y", "-i", temp_with_cover,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-        "-vf", scale_filter, "-pass", "1", "-passlogfile", passlog_base,
-        "-an", "-f", "null", os.devnull
-    ]
-    pass2 = [
-        "ffmpeg", "-y", "-i", temp_with_cover,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-b:v", f"{video_bitrate}k",
-        "-maxrate", f"{int(video_bitrate * 1.25)}k", "-bufsize", f"{video_bitrate * 2}k",
-        "-vf", scale_filter, "-pass", "2", "-passlogfile", passlog_base,
-        "-c:a", "aac", "-b:a", f"{audio_bitrate}k",
-        "-movflags", "+faststart", output_path
-    ]
-    subprocess.run(pass1, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(pass2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    if os.path.exists(temp_with_cover):
-        os.remove(temp_with_cover)
-
-    for suffix in ("-0.log", "-0.log.mbtree"):
-        p = passlog_base + suffix
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except Exception:
-                pass
+    raise last_exc
 
 
 def get_rank_badge(rank_index):
@@ -707,35 +729,22 @@ def get_rank_badge(rank_index):
     return f"🎬 #{rank_index + 1}"
 
 
-def send_video_to_lolka(file_path, text):
+def send_link_to_lolka(text):
     if not WEBHOOK_URL:
         raise ValueError("Секрет LOLKA_WEBHOOK_URL не задан!")
 
-    filename = "joyreactor_top.mp4"
     payload = {
-        "content": text,
-        "flags": 4,
-        "attachments": [
-            {
-                "id": 0,
-                "filename": filename
-            }
-        ]
+        "content": text
     }
 
     last_exc = None
     for attempt in range(3):
         try:
-            with open(file_path, "rb") as f:
-                files = {
-                    "files[0]": (filename, f, "video/mp4")
-                }
-                resp = requests.post(
-                    WEBHOOK_URL,
-                    data={"payload_json": json.dumps(payload, ensure_ascii=False)},
-                    files=files,
-                    timeout=180
-                )
+            resp = requests.post(
+                WEBHOOK_URL,
+                json=payload,
+                timeout=60
+            )
             if resp.status_code in (429, 500, 502, 503, 504):
                 retry_after = 5.0
                 try:
@@ -759,7 +768,7 @@ def send_video_to_lolka(file_path, text):
 
 
 def main():
-    log.info("Запуск скрипта парсера JoyReactor...")
+    log.info("Запуск скрипта парсера JoyReactor (1080p -> Catbox.moe -> Lolka)...")
 
     if not WEBHOOK_URL:
         log.error("Секрет LOLKA_WEBHOOK_URL не задан! Останавливаюсь.")
@@ -773,8 +782,7 @@ def main():
     else:
         log.warning("Файл cookies.txt не найден!")
 
-    log.info("Ищем Топ-%d лучших YouTube-видео за 14 дней на JoyReactor (postPager ALL, %d стр. × %d тегов)...",
-             TOP_COUNT, PAGES_PER_TAG, len(YOUTUBE_SEARCH_TAGS))
+    log.info("Ищем Топ-%d лучших YouTube-видео за 14 дней на JoyReactor...", TOP_COUNT)
     candidates = fetch_best_youtube_posts(session, history)
     log.info("Найдено подходящих постов: %d", len(candidates))
 
@@ -797,21 +805,26 @@ def main():
             ru_title = translate_to_russian(raw_title)
             channel_str = f" ({yt_meta['channel']})" if yt_meta.get("channel") else ""
 
-            ok, duration, yt_desc = download_youtube_video(item["yt_id"], raw_file)
+            ok, duration, yt_desc, quality_used = download_video_adaptive(item["yt_id"], raw_file)
 
             if not ok:
-                log.warning("Пост %s пропущен (длительность > %d сек или YouTube не отдал видео).",
-                            post_id, MAX_DURATION)
+                # Помечаем в историю, чтобы больше не тратить время на ролик >200 МБ или >10 мин
+                history.append({"id": post_id, "yt_id": item["yt_id"]})
+                save_history(history)
                 continue
 
             has_thumb = download_youtube_thumbnail(item["yt_id"], thumb_file)
-            prepare_video_for_lolka(raw_file, final_file, duration, thumb_file if has_thumb else None)
-            final_size = os.path.getsize(final_file) / (1024 * 1024)
+            prepend_thumbnail_frame(raw_file, thumb_file if has_thumb else None, final_file)
 
-            if final_size > 24.5:
-                log.warning("Пост %s слишком тяжелый после сжатия (%.2f МБ), пропускаем.",
-                            post_id, final_size)
+            final_size = os.path.getsize(final_file) / (1024 * 1024)
+            if final_size > 199.5:
+                log.warning("Пост %s после обработки превысил 200 МБ (%.2f МБ), в топку.", post_id, final_size)
+                history.append({"id": post_id, "yt_id": item["yt_id"]})
+                save_history(history)
                 continue
+
+            catbox_link = upload_to_catbox(final_file)
+            log.info("Видео загружено на Catbox: %s", catbox_link)
 
             ru_desc = build_russian_summary(
                 yt_title=raw_title,
@@ -828,14 +841,15 @@ def main():
             if ru_desc:
                 caption_parts.append(ru_desc)
 
-            rating_line = f"⭐ Рейтинг: +{item['rating']:.0f}"
+            rating_line = f"⭐ Рейтинг: +{item['rating']:.0f} | 📺 {quality_used}"
             dur_str = format_duration(duration)
             if dur_str:
                 rating_line += f" | ⏱️ {dur_str}"
             caption_parts.append(rating_line)
+            caption_parts.append(catbox_link)
 
-            send_video_to_lolka(final_file, "\n".join(caption_parts))
-            log.info("Пост %s успешно отправлен в Лолку (%.2f МБ)!", post_id, final_size)
+            send_link_to_lolka("\n".join(caption_parts))
+            log.info("Пост %s успешно отправлен в Лолку (%s, %.2f МБ)!", post_id, quality_used, final_size)
 
             history.append({"id": post_id, "yt_id": item["yt_id"]})
             save_history(history)
@@ -845,9 +859,7 @@ def main():
         except Exception as e:
             log.error("Ошибка при обработке поста %s: %s", post_id, e)
         finally:
-            for f in (raw_file, final_file, thumb_file,
-                      f"temp_cover_{final_file}",
-                      "ffmpeg2pass-0.log", "ffmpeg2pass-0.log.mbtree"):
+            for f in (raw_file, final_file, thumb_file):
                 if os.path.exists(f):
                     try:
                         os.remove(f)
