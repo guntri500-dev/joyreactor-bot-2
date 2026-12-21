@@ -1,8 +1,6 @@
 name: Weekly JoyReactor Top 12 to Lolka
 
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -31,25 +29,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install --upgrade "yt-dlp[default]" requests curl_cffi
+          pip install -r requirements.txt
 
-      - name: Создание файла куков
-        env:
-          JR_COOKIES: ${{ secrets.JR_COOKIES }}
-        run: |
-          if [ -n "$JR_COOKIES" ]; then
-            echo "$JR_COOKIES" > cookies.txt
-          fi
-
-      - name: Запуск парсера и отправка видео
+      - name: Запуск парсера и отправка в Лолку
         env:
           LOLKA_WEBHOOK_URL: ${{ secrets.LOLKA_WEBHOOK_URL }}
+          JR_COOKIES: ${{ secrets.JR_COOKIES }}
         run: python bot.py
 
-      - name: Очистка куков и сохранение истории posted_ids.json
+      - name: Сохранение списка отправленных постов
         run: |
-          rm -f cookies.txt
-          git config --local user.email "github-actions[bot]@https://github.com"
-          git config --local user.name "github-actions[bot]"
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
           git add posted_ids.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список отправленных видео" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Обновлен список постов" && git push)
