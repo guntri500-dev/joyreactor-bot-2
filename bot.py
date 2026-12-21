@@ -221,7 +221,6 @@ def fetch_joyreactor_posts(session):
 
             time.sleep(1.5)
 
-    # Фолбэк через GraphQL API JoyReactor, если HTML вернул SPA-оболочку без postContainer
     if not posts:
         logging.info("Пробуем получить посты через GraphQL API JoyReactor...")
         gql_posts = fetch_joyreactor_graphql(session)
@@ -284,7 +283,7 @@ def fetch_joyreactor_graphql(session):
                     for attr in (p.get("attributes") or []):
                         val = str(attr.get("value") or "")
                         m = re.search(
-                            r"(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/|^)([A-Za-z0-9_-]{11})(?:$|[?&/"'])",
+                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/|^)([A-Za-z0-9_-]{11})(?:$|[?&/\x22\x27])',
                             val
                         )
                         if m and ("youtube" in val.lower() or "youtu.be" in val.lower() or attr.get("type") == "YOUTUBE"):
@@ -293,7 +292,7 @@ def fetch_joyreactor_graphql(session):
                     if not yt_id:
                         txt_all = str(p.get("text") or "")
                         m = re.search(
-                            r"(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
+                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})',
                             txt_all
                         )
                         if m:
