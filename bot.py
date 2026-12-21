@@ -1,609 +1,554 @@
+import base64
+import json
+import logging
 import os
 import re
-import json
-import time
-import glob
-import random
-import shutil
-import logging
 import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
 import requests
-from curl_cffi import requests as cffi_requests
-from bs4 import BeautifulSoup
+import yt_dlp
+from deep_translator import GoogleTranslator, MyMemoryTranslator
+
+# === НАСТРОЙКИ ===
+CHANNEL_URL = "https://youtube.com/@KinomanTrailers/videos"
+POSTED_FILE = "posted_ids.json"
+COOKIES_FILE = "cookies.txt"
+WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL")
+
+MAX_DURATION = 600        # Максимум 10 минут
+HARD_LIMIT_MB = 24.9      # Абсолютный потолок — никогда не превышаем
+TARGET_SIZE_MB = 24.6     # Целимся сюда (запас 0.3 МБ под разброс 2-pass/VBV)
+AUDIO_BITRATE_MONO = 32   # Моно AAC 32k ≈ стерео 64k по качеству
+PLAYLIST_END = 30         # Сколько последних видео с канала смотреть
+TOP_COUNT = 2             # FIX: строго 2 ролика за запуск
+MAX_DAYS_BACK = 4         # «сегодня» + «вчера»
+MAX_RETRY_OVERFLOW = 3    # Сколько раз пережимать, если вылезли за HARD_LIMIT_MB
+
+# Сетевые настройки
+FORCE_IPV4 = True         # Принудительно IPv4 (лечит "Network is unreachable")
+DOWNLOAD_RETRIES = 3      # Сколько раз пробовать скачать одно видео
+DOWNLOAD_RETRY_DELAY = 8  # Пауза между попытками скачивания, сек
+# Прокси (если нужен): например "http://user:pass@host:port" или "socks5://host:port"
+PROXY_URL = os.environ.get("YTDLP_PROXY", "")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
+    datefmt="%Y-%m-%d %H:%M:%S",
+    stream=sys.stdout,
 )
-
-LOLKA_WEBHOOK_URL = os.environ.get("LOLKA_WEBHOOK_URL", "").strip()
-JR_COOKIES = os.environ.get("JR_COOKIES", "").strip()
-CATBOX_USERHASH = os.environ.get("CATBOX_USERHASH", "").strip()
-
-POSTED_IDS_FILE = "posted_ids.json"
-COOKIES_TXT_FILE = "cookies.txt"
-WORK_DIR = "temp_media"
-
-MAX_POSTS_PER_RUN = 12
-MAX_FILE_SIZE_MB = 195
-MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-
-BASE_URLS = [
-    "https://joyreactor.cc/tag/YouTube/best",
-    "https://joyreactor.cc/tag/YouTube"
-]
+log = logging.getLogger("kinoman_bot")
 
 
+# === ИСТОРИЯ ===
 def load_posted_ids():
-    if not os.path.exists(POSTED_IDS_FILE):
-        return set()
-    try:
-        with open(POSTED_IDS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return set(str(x) for x in data)
-    except Exception as e:
-        logging.warning(f"Не удалось прочитать {POSTED_IDS_FILE}: {e}")
-        return set()
-
-
-def save_posted_ids(posted_ids):
-    try:
-        with open(POSTED_IDS_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(list(posted_ids)), f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logging.error(f"Ошибка сохранения {POSTED_IDS_FILE}: {e}")
-
-
-def parse_cookies_dict(raw_cookies):
-    cookies = {}
-    if not raw_cookies:
-        return cookies
-
-    if raw_cookies.lstrip().startswith("# Netscape HTTP Cookie File") or "\t" in raw_cookies:
-        for line in raw_cookies.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split("\t")
-            if len(parts) >= 7:
-                k = re.sub(r"[\r\n\x00-\x1f]", "", parts[5]).strip()
-                v = re.sub(r"[\r\n\x00-\x1f]", "", parts[6]).strip()
-                if k and v:
-                    cookies[k] = v
-        return cookies
-
-    clean_raw = re.sub(r"[\r\n\x00-\x1f]", "", raw_cookies)
-    for item in clean_raw.split(";"):
-        item = item.strip()
-        if "=" in item:
-            k, v = item.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            if k and v:
-                cookies[k] = v
-    return cookies
-
-
-def write_netscape_cookies(raw_cookies, filepath):
-    if not raw_cookies:
-        return False
-    if raw_cookies.lstrip().startswith("# Netscape HTTP Cookie File"):
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(raw_cookies)
-        return True
-    cookies = parse_cookies_dict(raw_cookies)
-    if not cookies:
-        return False
-    lines = ["# Netscape HTTP Cookie File"]
-    for k, v in cookies.items():
-        lines.append(f".joyreactor.cc\tTRUE\t/\tFALSE\t2147483647\t{k}\t{v}")
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    return True
-
-
-def extract_posts_from_next_data(html, seen_in_run):
-    results = []
-    soup = BeautifulSoup(html, "html.parser")
-    script_tag = soup.find("script", id="__NEXT_DATA__")
-    if not script_tag or not script_tag.string:
-        return results
-
-    try:
-        data = json.loads(script_tag.string)
-    except Exception as e:
-        logging.warning(f"Ошибка парсинга __NEXT_DATA__: {e}")
-        return results
-
-    def walk(node):
-        if isinstance(node, dict):
-            if "id" in node and ("attributes" in node or "rating" in node):
-                pid = str(node.get("id", ""))
-                if pid.isdigit() and pid not in seen_in_run:
-                    yt_id = None
-                    attrs = node.get("attributes") or []
-                    if isinstance(attrs, list):
-                        for attr in attrs:
-                            if not isinstance(attr, dict):
-                                continue
-                            val = str(attr.get("value") or "")
-                            m = re.search(
-                                r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/|^)([A-Za-z0-9_-]{11})(?:$|[?&/\x22\x27])',
-                                val
-                            )
-                            if m and (
-                                "youtube" in val.lower()
-                                or "youtu.be" in val.lower()
-                                or str(attr.get("type", "")).upper() == "YOUTUBE"
-                            ):
-                                yt_id = m.group(1)
-                                break
-                    if not yt_id:
-                        txt_all = str(node.get("text") or "")
-                        m = re.search(
-                            r'(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})',
-                            txt_all
-                        )
-                        if m:
-                            yt_id = m.group(1)
-
-                    if yt_id:
-                        seen_in_run.add(pid)
-                        raw_text = str(node.get("text") or "")
-                        title = re.sub(r"<[^>]+>", " ", raw_text).strip()
-                        title = re.sub(r"\s+", " ", title)
-                        if len(title) > 250:
-                            title = title[:247] + "..."
-                        tags = []
-                        for t in (node.get("tags") or []):
-                            if isinstance(t, dict):
-                                tname = t.get("name") or t.get("seoName")
-                                if tname and str(tname).lower() != "youtube":
-                                    tags.append(str(tname))
-                        try:
-                            rating = float(node.get("rating") or 0)
-                        except (ValueError, TypeError):
-                            rating = 0.0
-
-                        results.append({
-                            "post_id": pid,
-                            "yt_id": yt_id,
-                            "rating": rating,
-                            "title": title,
-                            "tags": tags[:6],
-                            "post_url": f"https://joyreactor.cc/post/{pid}"
-                        })
-
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(data)
-    return results
-
-
-def fetch_joyreactor_posts(session):
-    posts = []
-    seen_in_run = set()
-
-    for base_url in BASE_URLS:
-        for page in range(1, 4):
-            url = base_url if page == 1 else f"{base_url}/{page}"
-            logging.info(f"Загружаем страницу: {url}")
-            try:
-                resp = session.get(url, timeout=30)
-                if resp.status_code != 200:
-                    logging.warning(f"HTTP {resp.status_code} при загрузке {url}")
-                    continue
-            except Exception as e:
-                logging.warning(f"Ошибка запроса {url}: {e}")
-                continue
-
-            html = resp.text
-
-            # 1. Пробуем извлечь посты из встроенного JSON Next.js (__NEXT_DATA__)
-            next_posts = extract_posts_from_next_data(html, seen_in_run)
-            if next_posts:
-                logging.info(f"Извлечено постов с YouTube из __NEXT_DATA__ ({url}): {len(next_posts)}")
-                posts.extend(next_posts)
-                time.sleep(1.5)
-                continue
-
-            # 2. Классический HTML-парсинг (на случай старой разметки)
-            soup = BeautifulSoup(html, "html.parser")
-            containers = soup.find_all("div", class_="postContainer")
-            if not containers:
-                containers = soup.find_all("div", id=re.compile(r"^postContainer\d+$"))
-
-            for post in containers:
-                post_id_raw = post.get("id", "")
-                match_id = re.search(r"(\d+)", post_id_raw)
-                if not match_id:
-                    continue
-                post_id = match_id.group(1)
-                if post_id in seen_in_run:
-                    continue
-
-                yt_id = None
-                for iframe in post.find_all("iframe"):
-                    src = iframe.get("src", "") or iframe.get("data-src", "")
-                    m = re.search(
-                        r"(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
-                        src
-                    )
-                    if m:
-                        yt_id = m.group(1)
-                        break
-
-                if not yt_id:
-                    for a in post.find_all("a", href=True):
-                        href = a["href"]
-                        m = re.search(
-                            r"(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
-                            href
-                        )
-                        if m:
-                            yt_id = m.group(1)
-                            break
-
-                if not yt_id:
-                    post_html = str(post)
-                    m = re.search(
-                        r"(?:youtube\.com/(?:embed/|watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})",
-                        post_html
-                    )
-                    if m:
-                        yt_id = m.group(1)
-
-                if not yt_id:
-                    continue
-
-                rating = 0.0
-                rating_el = post.find(class_=re.compile(r"post_rating"))
-                if rating_el:
-                    r_text = rating_el.get_text(strip=True).replace(",", ".")
-                    r_match = re.search(r"(-?\d+(?:\.\d+)?)", r_text)
-                    if r_match:
-                        try:
-                            rating = float(r_match.group(1))
-                        except ValueError:
-                            rating = 0.0
-
-                title_parts = []
-                content_div = post.find("div", class_="post_content")
-                if content_div:
-                    for p in content_div.find_all(["p", "h1", "h2", "h3"]):
-                        txt = p.get_text(" ", strip=True)
-                        if txt:
-                            title_parts.append(txt)
-                title = " ".join(title_parts).strip()
-                if len(title) > 250:
-                    title = title[:247] + "..."
-
-                tags = []
-                tag_list = post.find("div", class_="taglist") or post.find("h2", class_="taglist")
-                if tag_list:
-                    for a in tag_list.find_all("a"):
-                        t_txt = a.get_text(strip=True)
-                        if t_txt and t_txt.lower() != "youtube":
-                            tags.append(t_txt)
-
-                seen_in_run.add(post_id)
-                posts.append({
-                    "post_id": post_id,
-                    "yt_id": yt_id,
-                    "rating": rating,
-                    "title": title,
-                    "tags": tags[:6],
-                    "post_url": f"https://joyreactor.cc/post/{post_id}"
-                })
-
-            time.sleep(1.5)
-
-    posts.sort(key=lambda x: x["rating"], reverse=True)
-    return posts
-
-
-def clean_work_dir():
-    if os.path.exists(WORK_DIR):
-        shutil.rmtree(WORK_DIR, ignore_errors=True)
-    os.makedirs(WORK_DIR, exist_ok=True)
-
-
-def download_video_adaptive(yt_id, has_cookies):
-    yt_url = f"https://www.youtube.com/watch?v={yt_id}"
-    qualities = [
-        ("1080p", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"),
-        ("720p",  "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]"),
-        ("480p",  "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]")
-    ]
-
-    for label, fmt in qualities:
-        clean_work_dir()
-        out_tmpl = os.path.join(WORK_DIR, f"{yt_id}.%(ext)s")
-        cookie_note = " (с куками)" if has_cookies else ""
-        logging.info(f"Пробуем скачать {yt_id} в качестве {label}{cookie_note}...")
-
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "-f", fmt,
-            "--merge-output-format", "mp4",
-            "--write-thumbnail",
-            "--convert-thumbnails", "jpg",
-            "-o", out_tmpl,
-            yt_url
-        ]
-        if has_cookies and os.path.exists(COOKIES_TXT_FILE):
-            cmd.extend(["--cookies", COOKIES_TXT_FILE])
-
+    if not os.path.exists(POSTED_FILE):
+        return []
+    with open(POSTED_FILE, "r", encoding="utf-8") as f:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            logging.warning(f"Таймаут скачивания {yt_id} ({label})")
-            continue
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+            return []
+        except json.JSONDecodeError:
+            return []
 
-        mp4_files = glob.glob(os.path.join(WORK_DIR, f"{yt_id}*.mp4"))
-        if not mp4_files:
-            err_tail = (res.stderr or "").strip().splitlines()[-2:]
-            logging.warning(f"Не удалось скачать {yt_id} в {label}: {' | '.join(err_tail)}")
-            continue
 
-        video_path = mp4_files[0]
-        size_bytes = os.path.getsize(video_path)
-        size_mb = size_bytes / (1024 * 1024)
+def save_posted_ids(items):
+    with open(POSTED_FILE, "w", encoding="utf-8") as f:
+        json.dump(items[-1500:], f, ensure_ascii=False, separators=(",", ":"))
 
-        if size_bytes <= MAX_FILE_SIZE_BYTES:
-            logging.info(f"Успех! Скачано в {label} ({size_mb:.2f} МБ <= {MAX_FILE_SIZE_MB} МБ).")
-            jpg_files = glob.glob(os.path.join(WORK_DIR, f"{yt_id}*.jpg"))
-            thumb_path = jpg_files[0] if jpg_files else None
-            return video_path, thumb_path, label
+
+def build_seen_sets(posted):
+    seen_ids = set()
+    seen_yt = set()
+    for x in posted:
+        if isinstance(x, dict):
+            if x.get("id"):
+                seen_ids.add(str(x["id"]))
+            if x.get("yt_id"):
+                seen_yt.add(str(x["yt_id"]))
         else:
-            logging.warning(f"Файл в {label} слишком большой ({size_mb:.2f} МБ > {MAX_FILE_SIZE_MB} МБ). Понижаем качество...")
-
-    logging.warning(f"Ролик {yt_id} превышает {MAX_FILE_SIZE_MB} МБ даже в 480p — пропускаем пост.")
-    return None, None, None
+            seen_ids.add(str(x))
+    return seen_ids, seen_yt
 
 
-def get_video_resolution(video_path):
+def _base_ydl_opts():
+    """Общие опции yt-dlp: IPv4, прокси, куки."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+    }
+    if FORCE_IPV4:
+        opts["force_ipv4"] = True
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 50:
+        opts["cookiefile"] = COOKIES_FILE
+    return opts
+
+
+# === ПОИСК НОВЫХ ВИДЕО НА КАНАЛЕ ===
+def find_new_videos(posted_ids):
+    seen_ids, seen_yt = build_seen_sets(posted_ids)
+
+    ydl_opts = _base_ydl_opts()
+    ydl_opts.update({
+        "extract_flat": True,
+        "playlistend": PLAYLIST_END,
+    })
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(CHANNEL_URL, download=False)
+        entries = info.get("entries", []) or []
+
+    today = datetime.now(timezone.utc).date()
+    candidates = []
+
+    for entry in entries:
+        vid_id = entry.get("id")
+        if not vid_id:
+            continue
+        if vid_id in seen_ids or vid_id in seen_yt:
+            continue
+
+        duration = float(entry.get("duration") or 0)
+        if duration <= 0 or duration > MAX_DURATION:
+            continue
+
+        upload_date = entry.get("upload_date")
+        if upload_date and len(str(upload_date)) == 8:
+            try:
+                dt = datetime.strptime(str(upload_date), "%Y%m%d").date()
+                days_diff = (today - dt).days
+                if days_diff > MAX_DAYS_BACK:
+                    continue
+            except Exception:
+                pass
+
+        title = entry.get("title") or "Trailer"
+        view_count = int(entry.get("view_count") or 0)
+
+        candidates.append({
+            "id": vid_id,
+            "yt_id": vid_id,
+            "title": title,
+            "duration": duration,
+            "view_count": view_count,
+            "upload_date": upload_date,
+        })
+
+    log.info("Найдено новых подходящих видео за %d дн.: %d", MAX_DAYS_BACK, len(candidates))
+    return candidates
+
+
+# === СКАЧИВАНИЕ ===
+def _download_once(video_id, output_path):
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    query = f"https://www.youtube.com/watch?v={video_id}"
+    ydl_opts = _base_ydl_opts()
+    ydl_opts.update({
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        "outtmpl": output_path,
+        "merge_output_format": "mp4",
+        "remote_components": ["ejs:github"],
+        "noplaylist": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 30,
+    })
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([query])
+
+
+def download_video(video_id, output_path):
+    """Скачивание с ретраями — лечит временные сетевые сбои."""
+    last_exc = None
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        try:
+            _download_once(video_id, output_path)
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                return
+            raise RuntimeError("Файл не создан или слишком мал")
+        except Exception as e:
+            last_exc = e
+            log.warning("Скачивание %s: попытка %d/%d не удалась: %s",
+                        video_id, attempt, DOWNLOAD_RETRIES, e)
+            if attempt < DOWNLOAD_RETRIES:
+                time.sleep(DOWNLOAD_RETRY_DELAY * attempt)
+    raise last_exc if last_exc else RuntimeError("Не удалось скачать видео")
+
+
+# === ПРЕВЬЮ ===
+def download_youtube_thumbnail(yt_id, thumb_path):
+    if os.path.exists(thumb_path):
+        os.remove(thumb_path)
+
+    img_host = ".".join(["i", "ytimg", "com"])
+    base_thumb = "https:" + "/" + "/" + img_host + "/vi/" + yt_id
+
+    for variant in ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"):
+        try:
+            url = f"{base_thumb}/{variant}"
+            resp = requests.get(url, timeout=10)
+            if resp.status_code == 200 and len(resp.content) > 5000:
+                with open(thumb_path, "wb") as f:
+                    f.write(resp.content)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def get_video_stream_props(video_path):
     cmd = [
         "ffprobe", "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height",
-        "-of", "csv=s=x:p=0",
+        "-show_entries", "stream=width,height,r_frame_rate",
+        "-of", "json",
         video_path
     ]
-    try:
-        out = subprocess.check_output(cmd, text=True, timeout=30).strip()
-        if "x" in out:
-            w, h = out.split("x")[:2]
-            return int(w), int(h)
-    except Exception:
-        pass
-    return None, None
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(res.stdout or "{}")
+    streams = data.get("streams") or []
+    if not streams:
+        return 1280, 720, "30/1"
+    st = streams[0]
+    w = int(st.get("width") or 1280)
+    h = int(st.get("height") or 720)
+    fps = str(st.get("r_frame_rate") or "30/1")
+    if fps == "0/0":
+        fps = "30/1"
+    return w, h, fps
 
 
-def embed_thumbnail_intro(video_path, thumb_path):
-    if not thumb_path or not os.path.exists(thumb_path):
-        return video_path
-
-    w, h = get_video_resolution(video_path)
-    if not w or not h:
-        return video_path
-
-    final_path = os.path.join(WORK_DIR, "final_output.mp4")
-    vf = (
-        f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"setsar=1,fps=30,format=yuv420p"
-    )
+def has_audio_stream(video_path):
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-loop", "1", "-t", "1.5", "-i", thumb_path,
-        "-f", "lavfi", "-t", "1.5", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-        "-i", video_path,
-        "-filter_complex",
-        f"[0:v]{vf}[intro_v];"
-        f"[2:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"setsar=1,fps=30,format=yuv420p[main_v];"
-        f"[intro_v][1:a][main_v][2:a]concat=n=2:v=1:a=1[outv][outa]",
-        "-map", "[outv]", "-map", "[outa]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart",
-        final_path
+        "ffprobe", "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "json",
+        video_path
     ]
-
-    try:
-        subprocess.run(cmd, check=True, timeout=900)
-        if os.path.exists(final_path) and os.path.getsize(final_path) <= MAX_FILE_SIZE_BYTES:
-            size_mb = os.path.getsize(final_path) / (1024 * 1024)
-            logging.info(f"Обложка вклеена в исходном разрешении {w}x{h} ({size_mb:.2f} МБ)!")
-            return final_path
-    except Exception as e:
-        logging.warning(f"Не удалось вклеить обложку (отправим оригинал): {e}")
-
-    return video_path
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(res.stdout or "{}")
+    return bool(data.get("streams"))
 
 
-def upload_to_catbox(filepath):
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Referer": "https://catbox.moe/",
-        "Origin": "https://catbox.moe"
-    }
-    data = {"reqtype": "fileupload"}
-    if CATBOX_USERHASH:
-        data["userhash"] = CATBOX_USERHASH
-
-    with open(filepath, "rb") as f:
-        files = {"fileToUpload": (os.path.basename(filepath), f, "video/mp4")}
-        resp = requests.post(
-            "https://catbox.moe/user/api.php",
-            data=data,
-            files=files,
-            headers=headers,
-            timeout=300
-        )
-
-    if resp.status_code == 200 and resp.text.strip().startswith("https://"):
-        return resp.text.strip()
-    raise RuntimeError(f"Catbox HTTP {resp.status_code}: {resp.text.strip()[:120]}")
-
-
-def upload_to_tmpfiles(filepath):
-    headers = {"User-Agent": USER_AGENT}
-    with open(filepath, "rb") as f:
-        files = {"file": (os.path.basename(filepath), f, "video/mp4")}
-        resp = requests.post(
-            "https://tmpfiles.org/api/v1/upload",
-            files=files,
-            headers=headers,
-            timeout=300
-        )
-
-    if resp.status_code == 200:
-        payload = resp.json()
-        raw_url = payload.get("data", {}).get("url", "")
-        if raw_url.startswith("http"):
-            direct_url = raw_url.replace("http://", "https://").replace(
-                "tmpfiles.org/", "tmpfiles.org/dl/", 1
-            )
-            return direct_url
-    raise RuntimeError(f"tmpfiles HTTP {resp.status_code}: {resp.text.strip()[:120]}")
-
-
-def upload_to_0x0(filepath):
-    headers = {"User-Agent": "curl/8.5.0"}
-    with open(filepath, "rb") as f:
-        files = {"file": (os.path.basename(filepath), f, "video/mp4")}
-        resp = requests.post(
-            "https://0x0.st",
-            files=files,
-            headers=headers,
-            timeout=300
-        )
-
-    if resp.status_code == 200 and resp.text.strip().startswith("https://"):
-        return resp.text.strip()
-    raise RuntimeError(f"0x0.st HTTP {resp.status_code}: {resp.text.strip()[:120]}")
-
-
-def upload_video_cascade(filepath):
-    size_mb = os.path.getsize(filepath) / (1024 * 1024)
-    uploaders = [
-        ("Catbox.moe", upload_to_catbox),
-        ("tmpfiles.org", upload_to_tmpfiles),
-        ("0x0.st", upload_to_0x0)
-    ]
-
-    last_err = None
-    for name, func in uploaders:
-        for attempt in range(1, 3):
-            logging.info(f"Загружаем файл ({size_mb:.2f} МБ) на {name} (попытка {attempt}/2)...")
-            try:
-                url = func(filepath)
-                logging.info(f"Файл успешно загружен на {name}: {url}")
-                return url
-            except Exception as e:
-                last_err = e
-                logging.warning(f"Ошибка загрузки на {name} (попытка {attempt}/2): {e}")
-                if "HTTP 412" in str(e) or "HTTP 403" in str(e):
-                    break
-                time.sleep(3)
-
-    raise RuntimeError(f"Не удалось загрузить файл ни на один хостинг. Последняя ошибка: {last_err}")
-
-
-def send_to_lolka(post, video_url, quality_label):
-    if not LOLKA_WEBHOOK_URL:
-        raise RuntimeError("Не задан LOLKA_WEBHOOK_URL")
-
-    lines = []
-    if post["title"]:
-        lines.append(f"**{post['title']}**")
-
-    meta = [f"📺 {quality_label}", f"⭐ +{int(post['rating'])}", f"🔗 [Пост на JoyReactor](<{post['post_url']}>)"]
-    lines.append(" | ".join(meta))
-
-    if post["tags"]:
-        tags_str = " ".join(f"#{t.replace(' ', '_')}" for t in post["tags"])
-        lines.append(tags_str)
-
-    lines.append(video_url)
-    content = "\n".join(lines)
-
-    resp = requests.post(
-        LOLKA_WEBHOOK_URL,
-        json={"content": content},
-        timeout=30
-    )
-    if resp.status_code not in (200, 204):
-        raise RuntimeError(f"Lolka Webhook HTTP {resp.status_code}: {resp.text[:200]}")
-
-
-def main():
-    if not LOLKA_WEBHOOK_URL:
-        logging.error("Переменная окружения LOLKA_WEBHOOK_URL не задана!")
+def prepend_thumbnail_frame(video_path, thumb_path, output_path):
+    if not thumb_path or not os.path.exists(thumb_path):
+        if video_path != output_path:
+            os.rename(video_path, output_path)
         return
 
+    try:
+        w, h, fps = get_video_stream_props(video_path)
+        has_audio = has_audio_stream(video_path)
+
+        target_w, target_h = 1280, 720
+
+        vf_filter = (
+            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},eq=contrast=1.05:saturation=1.10,setsar=1[thumb];"
+            f"[0:v][thumb]overlay=0:0:enable='between(t,0,0.15)',"
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1[outv]"
+        )
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-loop", "1", "-framerate", "30", "-t", "0.2", "-i", thumb_path,
+            "-filter_complex", vf_filter,
+            "-map", "[outv]",
+        ]
+        if has_audio:
+            cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
+        else:
+            cmd.append("-an")
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "fast",
+            "-crf", "18",
+            "-movflags", "+faststart",
+            output_path
+        ])
+
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 20000:
+            log.info("Обложка вклеена (crf=18, eq) + кадр нормализован до 1280x720!")
+            return
+    except Exception as e:
+        log.warning("Ошибка при вклейке обложки: %s", e)
+
+    if video_path != output_path:
+        os.rename(video_path, output_path)
+
+
+# === СЖАТИЕ ===
+def _encode_two_pass(input_path, output_path, duration, video_bitrate,
+                     audio_bitrate, scale_filter):
+    passlog_base = os.path.join(
+        tempfile.gettempdir(),
+        f"ffpass_{os.getpid()}_{int(time.time() * 1000)}"
+    )
+
+    pass1 = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "slow",
+        "-b:v", f"{video_bitrate}k",
+        "-vf", scale_filter,
+        "-pass", "1", "-passlogfile", passlog_base,
+        "-an", "-f", "null", os.devnull
+    ]
+    pass2 = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "slow",
+        "-b:v", f"{video_bitrate}k",
+        "-maxrate", f"{int(video_bitrate * 1.4)}k",
+        "-bufsize", f"{video_bitrate * 2.8}k",
+        "-vf", scale_filter,
+        "-pass", "2", "-passlogfile", passlog_base,
+        "-c:a", "aac", "-b:a", f"{audio_bitrate}k", "-ac", "1",
+        "-movflags", "+faststart", output_path
+    ]
+
+    try:
+        subprocess.run(pass1, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(pass2, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        for suffix in ("-0.log", "-0.log.mbtree"):
+            p = passlog_base + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    return os.path.exists(output_path) and os.path.getsize(output_path) > 20000
+
+
+def _normalize_audio_mono(input_path, output_path, audio_bitrate):
+    cmd = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", f"{audio_bitrate}k", "-ac", "1",
+        "-movflags", "+faststart", output_path
+    ]
+    subprocess.run(cmd, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def prepare_video_for_lolka(input_path, output_path, duration, thumb_path=None):
+    temp_with_cover = f"temp_cover_{os.path.basename(output_path)}"
+    for f in (output_path, temp_with_cover):
+        if os.path.exists(f):
+            os.remove(f)
+
+    prepend_thumbnail_frame(input_path, thumb_path, temp_with_cover)
+
+    raw_size_mb = os.path.getsize(temp_with_cover) / (1024 * 1024)
+
+    # --- Ветка 1: файл уже лёгкий — видео без пережатия, только аудио в моно ---
+    if raw_size_mb <= TARGET_SIZE_MB:
+        log.info(
+            "Файл с превью весит %.2f МБ (<= %.2f МБ), видео без пережатия, аудио → моно %dk.",
+            raw_size_mb, TARGET_SIZE_MB, AUDIO_BITRATE_MONO
+        )
+        _normalize_audio_mono(temp_with_cover, output_path, AUDIO_BITRATE_MONO)
+        if os.path.exists(temp_with_cover):
+            os.remove(temp_with_cover)
+        if os.path.getsize(output_path) / (1024 * 1024) <= HARD_LIMIT_MB:
+            return
+        log.warning(
+            "После нормализации аудио файл %.2f МБ > %.2f МБ — переходим к пережатию.",
+            os.path.getsize(output_path) / (1024 * 1024), HARD_LIMIT_MB
+        )
+
+    # --- Ветка 2: 2-pass сжатие с гарантией не вылезти за HARD_LIMIT_MB ---
+    scale_filter = "scale='min(1280,iw)':-2" if duration <= 240 else "scale='min(960,iw)':-2"
+
+    current_target = TARGET_SIZE_MB
+    for attempt in range(1, MAX_RETRY_OVERFLOW + 1):
+        target_total_bitrate = (current_target * 8192) / max(duration, 1.0) * 0.97
+        video_bitrate = max(int(target_total_bitrate - AUDIO_BITRATE_MONO), 180)
+
+        log.info(
+            "Попытка %d/%d: сжимаем в 2 прохода (цель %.2f МБ, видео %d kbps, аудио моно %dk)...",
+            attempt, MAX_RETRY_OVERFLOW, current_target, video_bitrate, AUDIO_BITRATE_MONO
+        )
+
+        ok = _encode_two_pass(
+            temp_with_cover, output_path, duration,
+            video_bitrate, AUDIO_BITRATE_MONO, scale_filter
+        )
+        if not ok:
+            raise RuntimeError("ffmpeg 2-pass не создал выходной файл")
+
+        final_mb = os.path.getsize(output_path) / (1024 * 1024)
+        log.info("Готово: %.2f МБ (видео ~%d kbps)", final_mb, video_bitrate)
+
+        if final_mb <= HARD_LIMIT_MB:
+            break
+
+        overflow = final_mb - current_target
+        current_target = max(current_target - overflow - 0.3, 5.0)
+        log.warning(
+            "Файл %.2f МБ > потолка %.2f МБ! Снижаем цель до %.2f МБ и пережимаем...",
+            final_mb, HARD_LIMIT_MB, current_target
+        )
+    else:
+        final_mb = os.path.getsize(output_path) / (1024 * 1024)
+        if final_mb > HARD_LIMIT_MB:
+            raise RuntimeError(
+                f"Не удалось уложиться в {HARD_LIMIT_MB} МБ за {MAX_RETRY_OVERFLOW} попыток "
+                f"(последний размер {final_mb:.2f} МБ)"
+            )
+
+    if os.path.exists(temp_with_cover):
+        os.remove(temp_with_cover)
+
+
+# === ПЕРЕВОД ===
+def translate_title(title):
+    try:
+        return GoogleTranslator(source="auto", target="ru").translate(title)
+    except Exception:
+        try:
+            return MyMemoryTranslator(source="en-GB", target="ru-RU").translate(title)
+        except Exception as e:
+            log.warning("Ошибка перевода: %s", e)
+            return title
+
+
+# === ОТПРАВКА ===
+def send_to_lolka(video_path, caption):
+    if not WEBHOOK_URL:
+        raise ValueError("Не задан секрет LOLKA_WEBHOOK_URL")
+
+    filename = "kinoman_video.mp4"
+    payload = {
+        "content": caption,
+        "attachments": [
+            {
+                "id": 0,
+                "filename": filename
+            }
+        ]
+    }
+
+    last_exc = None
+    for attempt in range(3):
+        try:
+            with open(video_path, "rb") as f:
+                files = {
+                    "files[0]": (filename, f, "video/mp4")
+                }
+                response = requests.post(
+                    WEBHOOK_URL,
+                    data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                    files=files,
+                    timeout=180
+                )
+            if response.status_code in (429, 500, 502, 503, 504):
+                retry_after = 5.0
+                try:
+                    ra = response.json().get("retry_after")
+                    if ra:
+                        retry_after = float(ra)
+                except Exception:
+                    pass
+                log.warning("Lolka HTTP %s, повтор через %.1f с (попытка %d/3)",
+                            response.status_code, retry_after, attempt + 1)
+                time.sleep(retry_after)
+                continue
+            response.raise_for_status()
+            return
+        except Exception as e:
+            last_exc = e
+            log.warning("Ошибка отправки в Лолку (попытка %d/3): %s", attempt + 1, e)
+            if attempt < 2:
+                time.sleep(5)
+    if last_exc:
+        raise last_exc
+
+
+# === MAIN ===
+def main():
+    log.info("Запуск скрипта Kinoman Trailers...")
+
+    if not WEBHOOK_URL:
+        log.error("Секрет LOLKA_WEBHOOK_URL не задан! Останавливаюсь.")
+        sys.exit(1)
+
     posted_ids = load_posted_ids()
-    logging.info(f"В базе уже {len(posted_ids)} отправленных постов.")
+    candidates = find_new_videos(posted_ids)
 
-    session = cffi_requests.Session(impersonate="chrome")
-    cookies_dict = parse_cookies_dict(JR_COOKIES)
-    if cookies_dict:
-        session.cookies.update(cookies_dict)
-
-    has_cookies_txt = write_netscape_cookies(JR_COOKIES, COOKIES_TXT_FILE)
-
-    all_posts = fetch_joyreactor_posts(session)
-    new_posts = [p for p in all_posts if p["post_id"] not in posted_ids]
-    logging.info(f"Найдено новых постов с YouTube: {len(new_posts)}. Берем топ-{MAX_POSTS_PER_RUN}.")
+    if not candidates:
+        log.info("Новых подходящих видео за %d дн. не найдено.", MAX_DAYS_BACK)
+        return
 
     sent_count = 0
-    for idx, post in enumerate(new_posts[:MAX_POSTS_PER_RUN], start=1):
-        post_id = post["post_id"]
-        yt_id = post["yt_id"]
-        logging.info(f"[{idx}/{MAX_POSTS_PER_RUN}] Обрабатываем пост {post_id} (yt_id={yt_id}, рейтинг +{int(post['rating'])})...")
+    for item in candidates:
+        if sent_count >= TOP_COUNT:
+            break
+
+        vid_id = item["id"]
+        raw_file = f"raw_{vid_id}.mp4"
+        final_file = f"final_{vid_id}.mp4"
+        thumb_file = f"thumb_{vid_id}.jpg"
 
         try:
-            video_path, thumb_path, quality_label = download_video_adaptive(yt_id, has_cookies_txt)
-            if not video_path:
-                posted_ids.add(post_id)
-                save_posted_ids(posted_ids)
+            log.info("[%d/%d] Обрабатываем видео %s (yt_id=%s, длительность=%.0f сек)...",
+                     sent_count + 1, TOP_COUNT, item["title"], vid_id, item["duration"])
+
+            download_video(vid_id, raw_file)
+            has_thumb = download_youtube_thumbnail(vid_id, thumb_file)
+            prepare_video_for_lolka(raw_file, final_file, item["duration"],
+                                    thumb_file if has_thumb else None)
+            final_size = os.path.getsize(final_file) / (1024 * 1024)
+
+            if final_size > HARD_LIMIT_MB:
+                log.error("Видео %s всё ещё %.2f МБ > %.2f МБ — пропускаем.",
+                          vid_id, final_size, HARD_LIMIT_MB)
                 continue
 
-            ready_path = embed_thumbnail_intro(video_path, thumb_path)
-            video_url = upload_video_cascade(ready_path)
-            send_to_lolka(post, video_url, quality_label)
+            ru_title = translate_title(item["title"])
+            caption = f"🎬 **{ru_title}**\n_{item['title']}_\n👁 Просмотры: {item['view_count']}"
 
-            posted_ids.add(post_id)
+            send_to_lolka(final_file, caption)
+            log.info("Видео %s успешно отправлено в Лолку (%.2f МБ)!", vid_id, final_size)
+
+            posted_ids.append({"id": vid_id, "yt_id": vid_id})
             save_posted_ids(posted_ids)
             sent_count += 1
-            logging.info(f"Пост {post_id} успешно отправлен в Лолку!")
-
-            if idx < MAX_POSTS_PER_RUN:
-                pause = random.randint(8, 15)
-                time.sleep(pause)
+            time.sleep(5)
 
         except Exception as e:
-            logging.error(f"Ошибка при обработке поста {post_id}: {e}")
+            log.error("Ошибка при обработке видео %s: %s", vid_id, e)
         finally:
-            clean_work_dir()
+            for f in (raw_file, final_file, thumb_file,
+                      f"temp_cover_{final_file}"):
+                if os.path.exists(f):
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
 
-    logging.info(f"Готово! Успешно отправлено роликов: {sent_count}.")
+    log.info("Готово! Всего отправлено видео за запуск: %d", sent_count)
 
 
 if __name__ == "__main__":
